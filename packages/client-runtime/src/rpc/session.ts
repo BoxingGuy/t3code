@@ -194,6 +194,7 @@ export interface RpcSessionOptions {
   readonly providerStatusDeltas?: boolean;
   readonly modelCapabilityProfiles?: boolean;
   readonly pingInterval?: Duration.Input;
+  readonly isDirectDesktopPrimary?: (connection: PreparedConnection) => boolean;
   readonly onInitialConfig?: () => void;
 }
 
@@ -436,11 +437,13 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     const socketUrl = new URL(connection.socketUrl);
     socketUrl.searchParams.set(SOCKET_FRAME_PARTS_QUERY_PARAM, "1");
     socketUrl.searchParams.set(SOCKET_ACK_WINDOW_QUERY_PARAM, String(DEFAULT_SOCKET_ACK_WINDOW));
-    // Only the local primary desktop/host loopback socket skips idle pings; SSH tunnels also bind
-    // 127.0.0.1 locally and must keep liveness detection across sleep/wake and network drops.
-    const isDirectPrimaryLoopback =
-      connection.target._tag === "PrimaryConnectionTarget" && isLoopbackSocketUrl(socketUrl);
-    const suppressIdlePing = options.pingInterval === undefined && isDirectPrimaryLoopback;
+    // Only an explicitly identified desktop-managed primary loopback socket skips idle pings;
+    // browser tabs (including external `ssh -L` tunnels on 127.0.0.1) and remote/SSH targets
+    // keep liveness detection across sleep/wake and silent tunnel drops.
+    const suppressIdlePing =
+      options.isDirectDesktopPrimary?.(connection) === true &&
+      connection.target._tag === "PrimaryConnectionTarget" &&
+      isLoopbackSocketUrl(socketUrl);
     if (suppressIdlePing) {
       socketUrl.searchParams.set("t3LocalDirect", "1");
     }

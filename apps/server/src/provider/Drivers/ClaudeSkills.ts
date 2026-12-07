@@ -113,6 +113,71 @@ function readPathStatSnapshot(
   );
 }
 
+interface SkillDiscoveryWatchContext {
+  readonly watchedPaths: Set<string>;
+  readonly mustExistPaths: Set<string>;
+  readonly observedPreStats: Map<string, PathStatSnapshot>;
+  readonly canUseSettledCache: boolean;
+}
+
+const watchPathPreStat = (
+  fileSystem: FileSystem.FileSystem,
+  watch: SkillDiscoveryWatchContext | undefined,
+  targetPath: string,
+): Effect.Effect<void> => {
+  if (watch === undefined) return Effect.void;
+  watch.watchedPaths.add(targetPath);
+  if (!watch.canUseSettledCache || watch.observedPreStats.has(targetPath)) {
+    return Effect.void;
+  }
+  return readPathStatSnapshot(fileSystem, targetPath).pipe(
+    Effect.tap((snapshot) =>
+      Effect.sync(() => {
+        if (!watch.observedPreStats.has(targetPath)) {
+          watch.observedPreStats.set(targetPath, snapshot);
+        }
+      }),
+    ),
+    Effect.asVoid,
+  );
+};
+
+const readWatchedFileString = (
+  fileSystem: FileSystem.FileSystem,
+  watch: SkillDiscoveryWatchContext | undefined,
+  targetPath: string,
+): Effect.Effect<string | undefined> =>
+  watchPathPreStat(fileSystem, watch, targetPath).pipe(
+    Effect.andThen(
+      fileSystem.readFileString(targetPath).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            watch?.mustExistPaths.add(targetPath);
+          }),
+        ),
+        Effect.orElseSucceed(() => undefined),
+      ),
+    ),
+  );
+
+const watchedPathExists = (
+  fileSystem: FileSystem.FileSystem,
+  watch: SkillDiscoveryWatchContext | undefined,
+  targetPath: string,
+): Effect.Effect<boolean> =>
+  watchPathPreStat(fileSystem, watch, targetPath).pipe(
+    Effect.andThen(
+      fileSystem.exists(targetPath).pipe(
+        Effect.tap((exists) =>
+          Effect.sync(() => {
+            if (exists) watch?.mustExistPaths.add(targetPath);
+          }),
+        ),
+        Effect.orElseSucceed(() => false),
+      ),
+    ),
+  );
+
 type SkillFrontmatter =
   | { readonly kind: "missing" }
   | { readonly kind: "malformed" }
@@ -356,7 +421,7 @@ const readSkillSettings = Effect.fn("readSkillSettings")(function* (
   configDirPath: string,
   cwd: string | undefined,
   environment: NodeJS.ProcessEnv,
-  watchedPaths?: Set<string>,
+  watch?: SkillDiscoveryWatchContext,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -369,7 +434,7 @@ const readSkillSettings = Effect.fn("readSkillSettings")(function* (
   let syncedSkillsHidden = false;
   const repositoryRoot = cwd === undefined ? undefined : yield* findRepositoryRoot(cwd);
   if (repositoryRoot !== undefined) {
-    watchedPaths?.add(path.join(repositoryRoot, ".git"));
+    yield* watchPathPreStat(fileSystem, watch, path.join(repositoryRoot, ".git"));
   }
   const projectSettingsPath =
     cwd === undefined ? undefined : path.join(cwd, ".claude", "settings.json");
@@ -382,15 +447,11 @@ const readSkillSettings = Effect.fn("readSkillSettings")(function* (
     environment,
     repositoryRoot,
   );
-  for (const settingsPath of settingsPaths) {
-    watchedPaths?.add(settingsPath);
-  }
   const rawSettings = yield* Effect.forEach(
     settingsPaths,
     (settingsPath) =>
-      fileSystem.readFileString(settingsPath).pipe(
+      readWatchedFileString(fileSystem, watch, settingsPath).pipe(
         Effect.map((contents) => ({ settingsPath, contents })),
-        Effect.orElseSucceed(() => ({ settingsPath, contents: undefined })),
       ),
     { concurrency: "unbounded" },
   );
@@ -457,6 +518,7 @@ const readSkillSettings = Effect.fn("readSkillSettings")(function* (
 const InstalledPlugins = Schema.fromJsonString(
   Schema.Struct({ plugins: Schema.Record(Schema.String, Schema.Array(Schema.Unknown)) }),
 );
+const decodeInstalledPlugins = Schema.decodeEffect(InstalledPlugins);
 const decodeInstalledPlugin = Schema.decodeUnknownOption(
   Schema.Struct({
     scope: Schema.Literals(["user", "project", "local", "managed"]),
@@ -471,13 +533,16 @@ const PluginManifest = Schema.fromJsonString(
     defaultEnabled: Schema.optional(Schema.Unknown),
   }),
 );
+const decodePluginManifest = Schema.decodeEffect(PluginManifest);
 const KnownMarketplaces = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
+const decodeKnownMarketplaces = Schema.decodeEffect(KnownMarketplaces);
 const decodeKnownMarketplace = Schema.decodeUnknownOption(
   Schema.Struct({ installLocation: Schema.NonEmptyString }),
 );
 const MarketplaceManifest = Schema.fromJsonString(
   Schema.Struct({ plugins: Schema.Array(Schema.Unknown) }),
 );
+const decodeMarketplaceManifest = Schema.decodeEffect(MarketplaceManifest);
 const decodeMarketplaceEntry = Schema.decodeUnknownOption(
   Schema.Struct({
     name: Schema.String,
@@ -489,6 +554,7 @@ const decodeMarketplaceEntry = Schema.decodeUnknownOption(
 const SyncedPlugins = Schema.fromJsonString(
   Schema.Struct({ plugins: Schema.Array(Schema.Unknown) }),
 );
+const decodeSyncedPlugins = Schema.decodeEffect(SyncedPlugins);
 const decodeSyncedPlugin = Schema.decodeUnknownOption(
   Schema.Struct({
     pluginId: Schema.String,
@@ -518,22 +584,21 @@ function isInsideDirectory(path: Path.Path, directory: string, candidate: string
 
 const readPluginManifest = Effect.fn("readPluginManifest")(function* (
   pluginPath: string,
-  watchedPaths?: Set<string>,
+  watch?: SkillDiscoveryWatchContext,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const manifestPath = path.join(pluginPath, ".claude-plugin", "plugin.json");
-  watchedPaths?.add(manifestPath);
-  return yield* fileSystem.readFileString(manifestPath).pipe(
-    Effect.flatMap(Schema.decodeUnknownEffect(PluginManifest)),
-    Effect.orElseSucceed(() => undefined),
-  );
+  const contents = yield* readWatchedFileString(fileSystem, watch, manifestPath);
+  if (contents === undefined) return undefined;
+  return yield* decodePluginManifest(contents).pipe(Effect.orElseSucceed(() => undefined));
 });
 
 /** Declared skill folders that exist inside the install, through symlinks too, as the native loader requires. */
 const containedSkillDirectories = Effect.fn("containedSkillDirectories")(function* (
   installPath: string,
   declared: ReadonlyArray<string>,
+  watch?: SkillDiscoveryWatchContext,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -546,6 +611,7 @@ const containedSkillDirectories = Effect.fn("containedSkillDirectories")(functio
     if (!isInsideDirectory(path, installPath, directory) || canonicalInstallPath === undefined) {
       continue;
     }
+    yield* watchPathPreStat(fileSystem, watch, directory);
     const canonicalDirectory = yield* fileSystem
       .realPath(directory)
       .pipe(Effect.orElseSucceed(() => undefined));
@@ -565,13 +631,16 @@ const pluginSkillRoots = Effect.fn("pluginSkillRoots")(function* (
   prefix: string,
   manifest: typeof PluginManifest.Type | undefined,
   entrySkills?: ReadonlyArray<string>,
+  watch?: SkillDiscoveryWatchContext,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const defaultDirectory = path.join(installPath, "skills");
   // A root-sourced marketplace entry's skills list replaces the plugin's skills; `./` means skills/.
   const entryDirectories =
-    entrySkills === undefined ? [] : yield* containedSkillDirectories(installPath, entrySkills);
+    entrySkills === undefined
+      ? []
+      : yield* containedSkillDirectories(installPath, entrySkills, watch);
   if (entryDirectories.length > 0) {
     return entryDirectories.map((directory) => ({
       directory: directory === installPath ? defaultDirectory : directory,
@@ -580,20 +649,21 @@ const pluginSkillRoots = Effect.fn("pluginSkillRoots")(function* (
     }));
   }
   const roots: Array<ClaudeSkillRoot> = [];
-  const hasDefaultDirectory = yield* fileSystem
-    .exists(defaultDirectory)
-    .pipe(Effect.orElseSucceed(() => false));
+  const hasDefaultDirectory = yield* watchedPathExists(fileSystem, watch, defaultDirectory);
   if (hasDefaultDirectory) roots.push({ directory: defaultDirectory, scope, prefix });
   const declared = manifest?.skills;
   if (declared === undefined && !hasDefaultDirectory) {
-    const hasRootSkill = yield* fileSystem
-      .exists(path.join(installPath, "SKILL.md"))
-      .pipe(Effect.orElseSucceed(() => false));
+    const hasRootSkill = yield* watchedPathExists(
+      fileSystem,
+      watch,
+      path.join(installPath, "SKILL.md"),
+    );
     if (hasRootSkill) roots.push({ directory: installPath, scope, prefix });
   }
   const declaredDirectories = yield* containedSkillDirectories(
     installPath,
     typeof declared === "string" ? [declared] : (declared ?? []),
+    watch,
   );
   for (const directory of declaredDirectories) roots.push({ directory, scope, prefix });
   return roots;
@@ -604,13 +674,17 @@ const resolveSyncedPluginBucket = Effect.fn("resolveSyncedPluginBucket")(functio
   config: Pick<ClaudeSettings, "homePath">,
   configDirPath: string,
   environment: NodeJS.ProcessEnv,
-  watchedPaths?: Set<string>,
+  watch?: SkillDiscoveryWatchContext,
 ) {
+  const fileSystem = yield* FileSystem.FileSystem;
   const accountConfigPath = yield* claudeAccountConfigPath(
     config.homePath.trim() || environment.CLAUDE_CONFIG_DIR?.trim() ? configDirPath : undefined,
   );
-  watchedPaths?.add(accountConfigPath);
+  yield* watchPathPreStat(fileSystem, watch, accountConfigPath);
   const account = yield* readClaudeOauthAccount(accountConfigPath);
+  if (account !== undefined) {
+    watch?.mustExistPaths.add(accountConfigPath);
+  }
   const organizationId = environment.CLAUDE_CODE_ORGANIZATION_UUID ?? account?.organizationUuid;
   // A stored claude.ai login names its own account; an injected token uses the env account.
   const environmentAccountId = environment.CLAUDE_CODE_ACCOUNT_UUID;
@@ -636,20 +710,26 @@ const resolveSyncedPluginBucket = Effect.fn("resolveSyncedPluginBucket")(functio
 /** A plugin folder itself, or else the manifest-bearing plugins directly inside it. */
 const expandInlinePluginDirectory = Effect.fn("expandInlinePluginDirectory")(function* (
   directory: string,
+  watch?: SkillDiscoveryWatchContext,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const exists = (candidate: string) =>
-    fileSystem.exists(candidate).pipe(Effect.orElseSucceed(() => false));
   for (const component of [path.join(".claude-plugin", "plugin.json"), "skills", "SKILL.md"]) {
-    if (yield* exists(path.join(directory, component))) return [directory];
+    if (yield* watchedPathExists(fileSystem, watch, path.join(directory, component))) {
+      return [directory];
+    }
   }
+  yield* watchPathPreStat(fileSystem, watch, directory);
   const children = yield* fileSystem
     .readDirectory(directory)
     .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+  if (children.length > 0) {
+    watch?.mustExistPaths.add(directory);
+  }
   return yield* Effect.filter(
     [...children].sort().map((child) => path.join(directory, child)),
-    (child) => exists(path.join(child, ".claude-plugin", "plugin.json")),
+    (child) =>
+      watchedPathExists(fileSystem, watch, path.join(child, ".claude-plugin", "plugin.json")),
   );
 });
 
@@ -663,8 +743,9 @@ const discoverInlinePluginSkillRoots = Effect.fn("discoverInlinePluginSkillRoots
   cwd: string | undefined,
   enabledPlugins: ReadonlyMap<string, boolean>,
   managedPluginNames: ReadonlySet<string>,
-  watchedPaths?: Set<string>,
+  watch?: SkillDiscoveryWatchContext,
 ) {
+  const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const home = yield* HostProcess.HomeDirectory;
   const platform = yield* HostProcess.Platform;
@@ -684,12 +765,12 @@ const discoverInlinePluginSkillRoots = Effect.fn("discoverInlinePluginSkillRoots
       .map((directory) => path.resolve(directory)),
   ];
   for (const directory of directories) {
-    watchedPaths?.add(directory);
-    for (const installPath of yield* expandInlinePluginDirectory(directory)) {
+    yield* watchPathPreStat(fileSystem, watch, directory);
+    for (const installPath of yield* expandInlinePluginDirectory(directory, watch)) {
       if (seen.has(installPath)) continue;
       seen.add(installPath);
-      watchedPaths?.add(installPath);
-      const manifest = yield* readPluginManifest(installPath, watchedPaths);
+      yield* watchPathPreStat(fileSystem, watch, installPath);
+      const manifest = yield* readPluginManifest(installPath, watch);
       const prefix = manifest?.name ?? path.basename(installPath);
       // A `<name>@inline` setting wins; otherwise the manifest's `defaultEnabled` decides.
       const setting = enabledPlugins.get(`${prefix}@inline`);
@@ -699,7 +780,9 @@ const discoverInlinePluginSkillRoots = Effect.fn("discoverInlinePluginSkillRoots
       // Managed enabledPlugins entries, true or false, lock the name against inline copies.
       if (managedPluginNames.has(pluginNameKey(prefix))) continue;
       names.add(pluginNameKey(prefix));
-      roots.push(...(yield* pluginSkillRoots(installPath, "user", prefix, manifest)));
+      roots.push(
+        ...(yield* pluginSkillRoots(installPath, "user", prefix, manifest, undefined, watch)),
+      );
     }
   }
   return { roots, names };
@@ -712,7 +795,7 @@ const discoverPluginSkillRoots = Effect.fn("discoverPluginSkillRoots")(function*
   inlinePluginNames: ReadonlySet<string>,
   syncedBucket: string | undefined,
   environment: NodeJS.ProcessEnv,
-  watchedPaths?: Set<string>,
+  watch?: SkillDiscoveryWatchContext,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -723,17 +806,21 @@ const discoverPluginSkillRoots = Effect.fn("discoverPluginSkillRoots")(function*
     : path.join(configDirPath, "plugins");
   const installedPluginsPath = path.join(pluginsPath, "installed_plugins.json");
   const knownMarketplacesPath = path.join(pluginsPath, "known_marketplaces.json");
-  watchedPaths?.add(pluginsPath);
-  watchedPaths?.add(installedPluginsPath);
-  watchedPaths?.add(knownMarketplacesPath);
+  yield* watchPathPreStat(fileSystem, watch, pluginsPath);
   const [installed, knownMarketplaces, workspace] = yield* Effect.all(
     [
-      fileSystem.readFileString(installedPluginsPath).pipe(
-        Effect.flatMap(Schema.decodeUnknownEffect(InstalledPlugins)),
+      readWatchedFileString(fileSystem, watch, installedPluginsPath).pipe(
+        Effect.flatMap((contents) =>
+          contents === undefined ? Effect.undefined : decodeInstalledPlugins(contents),
+        ),
         Effect.orElseSucceed(() => undefined),
       ),
-      fileSystem.readFileString(knownMarketplacesPath).pipe(
-        Effect.flatMap(Schema.decodeUnknownEffect(KnownMarketplaces)),
+      readWatchedFileString(fileSystem, watch, knownMarketplacesPath).pipe(
+        Effect.flatMap((contents) =>
+          contents === undefined
+            ? Effect.succeed({} as Record<string, unknown>)
+            : decodeKnownMarketplaces(contents),
+        ),
         Effect.orElseSucceed((): Record<string, unknown> => ({})),
       ),
       // The CLI's process.cwd() resolves symlinks; registry projectPath values remain lexical.
@@ -761,14 +848,13 @@ const discoverPluginSkillRoots = Effect.fn("discoverPluginSkillRoots")(function*
         location === undefined
           ? undefined
           : path.join(location, ".claude-plugin", "marketplace.json");
-      if (marketplaceManifestPath !== undefined) {
-        watchedPaths?.add(marketplaceManifestPath);
-      }
       const manifest =
         marketplaceManifestPath === undefined
           ? undefined
-          : yield* fileSystem.readFileString(marketplaceManifestPath).pipe(
-              Effect.flatMap(Schema.decodeUnknownEffect(MarketplaceManifest)),
+          : yield* readWatchedFileString(fileSystem, watch, marketplaceManifestPath).pipe(
+              Effect.flatMap((contents) =>
+                contents === undefined ? Effect.undefined : decodeMarketplaceManifest(contents),
+              ),
               Effect.orElseSucceed(() => undefined),
             );
       marketplaceEntries.set(marketplace, manifest?.plugins ?? []);
@@ -805,16 +891,14 @@ const discoverPluginSkillRoots = Effect.fn("discoverPluginSkillRoots")(function*
     );
     // The native loader keeps registry order, preferring the first install that exists.
     const existing = yield* Effect.findFirst(applicable, (record) =>
-      fileSystem
-        .exists(path.resolve(cwd ?? ".", record.installPath))
-        .pipe(Effect.orElseSucceed(() => false)),
+      watchedPathExists(fileSystem, watch, path.resolve(cwd ?? ".", record.installPath)),
     );
     const install = Option.getOrElse(existing, () => applicable[0]);
     if (!install) continue;
     const scope = install.scope === "user" || install.scope === "managed" ? "user" : "project";
     const installPath = path.resolve(cwd ?? ".", install.installPath);
-    watchedPaths?.add(installPath);
-    const manifest = yield* readPluginManifest(installPath, watchedPaths);
+    yield* watchPathPreStat(fileSystem, watch, installPath);
+    const manifest = yield* readPluginManifest(installPath, watch);
     const prefix = manifest?.name ?? key.split("@")[0];
     if (!prefix || inlinePluginNames.has(pluginNameKey(prefix))) continue;
     // A registry record whose install is gone loads nothing and claims no namespace.
@@ -824,7 +908,9 @@ const discoverPluginSkillRoots = Effect.fn("discoverPluginSkillRoots")(function*
       separator > 0
         ? yield* readRootEntrySkills(key.slice(separator + 1), key.slice(0, separator))
         : undefined;
-    roots.push(...(yield* pluginSkillRoots(installPath, scope, prefix, manifest, entrySkills)));
+    roots.push(
+      ...(yield* pluginSkillRoots(installPath, scope, prefix, manifest, entrySkills, watch)),
+    );
   }
   if (syncedBucket === undefined) return roots;
 
@@ -832,21 +918,19 @@ const discoverPluginSkillRoots = Effect.fn("discoverPluginSkillRoots")(function*
   const bucketPath = path.join(syncedPath, syncedBucket);
   const bucketMarkerPath = path.join(syncedPath, `.bucket-${syncedBucket}`);
   const syncedManifestPath = path.join(bucketPath, "manifest.json");
-  watchedPaths?.add(syncedPath);
-  watchedPaths?.add(bucketPath);
-  watchedPaths?.add(bucketMarkerPath);
-  watchedPaths?.add(syncedManifestPath);
+  yield* watchPathPreStat(fileSystem, watch, syncedPath);
+  yield* watchPathPreStat(fileSystem, watch, bucketPath);
   const disabledSyncedPlugins = new Set(
     [...enabledPlugins].flatMap(([pluginKey, enabled]) =>
       !enabled && pluginKey.endsWith("@synced") ? [pluginNameKey(pluginKey.slice(0, -7))] : [],
     ),
   );
-  const hasBucketMarker = yield* fileSystem
-    .exists(bucketMarkerPath)
-    .pipe(Effect.orElseSucceed(() => false));
+  const hasBucketMarker = yield* watchedPathExists(fileSystem, watch, bucketMarkerPath);
   if (!hasBucketMarker) return roots;
-  const synced = yield* fileSystem.readFileString(syncedManifestPath).pipe(
-    Effect.flatMap(Schema.decodeUnknownEffect(SyncedPlugins)),
+  const synced = yield* readWatchedFileString(fileSystem, watch, syncedManifestPath).pipe(
+    Effect.flatMap((contents) =>
+      contents === undefined ? Effect.undefined : decodeSyncedPlugins(contents),
+    ),
     Effect.orElseSucceed(() => undefined),
   );
   for (const row of synced?.plugins ?? []) {
@@ -860,14 +944,16 @@ const discoverPluginSkillRoots = Effect.fn("discoverPluginSkillRoots")(function*
         ? `${directoryName}~g${generation}`
         : directoryName,
     );
-    watchedPaths?.add(pluginPath);
-    const manifest = yield* readPluginManifest(pluginPath, watchedPaths);
+    yield* watchPathPreStat(fileSystem, watch, pluginPath);
+    const manifest = yield* readPluginManifest(pluginPath, watch);
     const prefix = manifest?.name ?? directoryName;
     // An installed plugin of the same name, then the first synced row, holds the namespace.
     const key = pluginNameKey(prefix);
     if (claimedPluginNames.has(key) || disabledSyncedPlugins.has(key)) continue;
     claimedPluginNames.add(key);
-    roots.push(...(yield* pluginSkillRoots(pluginPath, "user", prefix, manifest)));
+    roots.push(
+      ...(yield* pluginSkillRoots(pluginPath, "user", prefix, manifest, undefined, watch)),
+    );
   }
   return roots;
 });
@@ -878,19 +964,16 @@ const discoverSyncedSkillRoot = Effect.fn("discoverSyncedSkillRoot")(function* (
   config: Pick<ClaudeSettings, "homePath">,
   configDirPath: string,
   environment: NodeJS.ProcessEnv,
-  watchedPaths?: Set<string>,
+  watch?: SkillDiscoveryWatchContext,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const syncedPath = path.join(configDirPath, "skills", "synced");
-  watchedPaths?.add(syncedPath);
-  const bucket = yield* resolveSyncedPluginBucket(config, configDirPath, environment, watchedPaths);
+  yield* watchPathPreStat(fileSystem, watch, syncedPath);
+  const bucket = yield* resolveSyncedPluginBucket(config, configDirPath, environment, watch);
   if (bucket === undefined) return [];
   const bucketMarkerPath = path.join(syncedPath, `.bucket-${bucket}`);
-  watchedPaths?.add(bucketMarkerPath);
-  const hasBucketMarker = yield* fileSystem
-    .exists(bucketMarkerPath)
-    .pipe(Effect.orElseSucceed(() => false));
+  const hasBucketMarker = yield* watchedPathExists(fileSystem, watch, bucketMarkerPath);
   if (!hasBucketMarker) return [];
   return [
     {
@@ -1089,10 +1172,19 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
     }
   }
 
-  const watchedPaths = new Set<string>([configDirPath]);
+  const watchedPaths = new Set<string>();
   const mustExistPaths = new Set<string>();
   const observedPreStats = new Map<string, PathStatSnapshot>();
-  if (cwd !== undefined) watchedPaths.add(cwd);
+  const watch: SkillDiscoveryWatchContext = {
+    watchedPaths,
+    mustExistPaths,
+    observedPreStats,
+    canUseSettledCache,
+  };
+  yield* watchPathPreStat(fileSystem, watch, configDirPath);
+  if (cwd !== undefined) {
+    yield* watchPathPreStat(fileSystem, watch, cwd);
+  }
 
   const {
     skillOverrides,
@@ -1101,22 +1193,17 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
     syncedPluginsHidden,
     syncedSkillsHidden,
     envContentsByPath,
-  } = yield* readSkillSettings(configDirPath, cwd, env, watchedPaths);
-  for (const settingsPath of envContentsByPath.keys()) {
-    mustExistPaths.add(settingsPath);
-  }
+  } = yield* readSkillSettings(configDirPath, cwd, env, watch);
   const managedDirectory = claudeManagedDirectory(path, platform, env);
   const syncedPluginsDir = path.join(configDirPath, "plugins", "synced");
-  watchedPaths.add(syncedPluginsDir);
   // Most installs have no synced folder; skip reading `.claude.json` for them.
   const hasSyncedPlugins =
-    !syncedPluginsHidden &&
-    (yield* fileSystem.exists(syncedPluginsDir).pipe(Effect.orElseSucceed(() => false)));
-  if (hasSyncedPlugins) {
-    mustExistPaths.add(syncedPluginsDir);
+    !syncedPluginsHidden && (yield* watchedPathExists(fileSystem, watch, syncedPluginsDir));
+  if (syncedPluginsHidden) {
+    yield* watchPathPreStat(fileSystem, watch, syncedPluginsDir);
   }
   const syncedBucket = hasSyncedPlugins
-    ? yield* resolveSyncedPluginBucket(config, configDirPath, env, watchedPaths)
+    ? yield* resolveSyncedPluginBucket(config, configDirPath, env, watch)
     : undefined;
   // Claude applies its settings `env` over the inherited environment. Reuse already-read files.
   const settingsEnvPaths = claudeSettingsPaths(path, configDirPath, undefined, platform, env);
@@ -1136,14 +1223,14 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
     cwd,
     enabledPlugins,
     managedPluginNames,
-    watchedPaths,
+    watch,
   );
 
   const [syncedSkillRoots, pluginSkillRootEntries] = yield* Effect.all(
     [
       syncedSkillsHidden
         ? Effect.succeed([] as ReadonlyArray<ClaudeSkillRoot>)
-        : discoverSyncedSkillRoot(config, configDirPath, env, watchedPaths),
+        : discoverSyncedSkillRoot(config, configDirPath, env, watch),
       discoverPluginSkillRoots(
         configDirPath,
         cwd,
@@ -1151,7 +1238,7 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
         inlinePlugins.names,
         syncedBucket,
         env,
-        watchedPaths,
+        watch,
       ),
     ],
     { concurrency: "unbounded" },
@@ -1179,12 +1266,10 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
     roots,
     (root) =>
       Effect.gen(function* () {
-        watchedPaths.add(root.directory);
+        yield* watchPathPreStat(fileSystem, watch, root.directory);
         const singleSkill =
           root.prefix !== undefined &&
-          (yield* fileSystem
-            .exists(path.join(root.directory, "SKILL.md"))
-            .pipe(Effect.orElseSucceed(() => false)));
+          (yield* watchedPathExists(fileSystem, watch, path.join(root.directory, "SKILL.md")));
         const entries = singleSkill
           ? [path.basename(root.directory)]
           : yield* fileSystem
@@ -1208,19 +1293,24 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
                 if (cachedFrontmatter !== undefined) {
                   const currentStat = yield* readPathStatSnapshot(fileSystem, skillPath);
                   preStat = currentStat;
+                  if (!observedPreStats.has(skillPath)) {
+                    observedPreStats.set(skillPath, currentStat);
+                  }
                   if (
                     statSnapshotsMatch(currentStat, cachedFrontmatter.stat) &&
                     isPathStatSettled(currentStat, nowMs)
                   ) {
                     if (currentStat.exists) {
                       mustExistPaths.add(skillPath);
-                      observedPreStats.set(skillPath, currentStat);
                     }
                     return { entry, skillPath, frontmatter: cachedFrontmatter.frontmatter };
                   }
                   caches.frontmatter.delete(skillPath);
                 } else {
                   preStat = yield* readPathStatSnapshot(fileSystem, skillPath);
+                  if (!observedPreStats.has(skillPath)) {
+                    observedPreStats.set(skillPath, preStat);
+                  }
                 }
               }
               const contents = yield* fileSystem
@@ -1230,9 +1320,6 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
                 return { entry, skillPath, frontmatter: undefined };
               }
               mustExistPaths.add(skillPath);
-              if (preStat !== undefined) {
-                observedPreStats.set(skillPath, preStat);
-              }
               const frontmatter = parseSkillFrontmatter(contents);
               if (canUseSettledCache && preStat !== undefined && preStat.exists) {
                 const postStat = yield* readPathStatSnapshot(fileSystem, skillPath);

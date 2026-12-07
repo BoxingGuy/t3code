@@ -225,6 +225,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
   const refreshLock = yield* Semaphore.make(1);
   const leases = new Map<string, number>();
   let running: { readonly operationId: string; readonly fiber: Fiber.Fiber<void> } | undefined;
+  let mutationGeneration = 0;
   const state = yield* SubscriptionRef.make<ProviderInstallState>({
     driver: DRIVER,
     operationId: null,
@@ -1543,6 +1544,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
               ? "Downloading Google's official Antigravity runtime."
               : "Checking the installed runtime.",
         };
+        mutationGeneration += 1;
         yield* SubscriptionRef.set(state, next);
         const work = (
           reuse === undefined
@@ -1642,6 +1644,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
               "Stop Antigravity sessions and sign-in flows before removing its managed runtime.",
             );
           }
+          mutationGeneration += 1;
           if ((yield* fs.exists(managedDirectory)) || (yield* isSymlink(managedDirectory))) {
             const homeDirectory = yield* HostProcess.HomeDirectory;
             yield* withManagedLock(
@@ -1713,37 +1716,43 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
   );
 
   const runStartupDiscovery = Effect.gen(function* () {
+    const discoveryGeneration = mutationGeneration;
+    const isStale = () => discoveryGeneration !== mutationGeneration;
     yield* Effect.gen(function* () {
-      if (isRunning(yield* SubscriptionRef.get(state))) return;
+      if (isStale() || isRunning(yield* SubscriptionRef.get(state))) return;
       const canRemove =
         (yield* fs.exists(managedDirectory)) || (yield* isSymlink(managedDirectory));
-      yield* SubscriptionRef.update(state, (current) => ({ ...current, canRemove }));
+      if (isStale()) return;
+      yield* SubscriptionRef.update(state, (current) =>
+        isStale() || isRunning(current) ? current : { ...current, canRemove },
+      );
+      if (isStale() || isRunning(yield* SubscriptionRef.get(state))) return;
       if (!(yield* fs.exists(activePath))) return;
       yield* gate.withPermit(
         withManagedLock(
           "activate",
           Effect.gen(function* () {
-            if (isRunning(yield* SubscriptionRef.get(state))) return;
+            if (isStale() || isRunning(yield* SubscriptionRef.get(state))) return;
             if (!(yield* fs.exists(activePath))) {
               const exists =
                 (yield* fs.exists(managedDirectory)) || (yield* isSymlink(managedDirectory));
-              yield* SubscriptionRef.update(state, (current) => ({
-                ...current,
-                canRemove: exists,
-              }));
+              if (isStale()) return;
+              yield* SubscriptionRef.update(state, (current) =>
+                isStale() || isRunning(current) ? current : { ...current, canRemove: exists },
+              );
               return;
             }
             yield* ensureRealManagedRoot("activate");
             const active = yield* readRecord(activePath, ActiveRelease);
             const inspected = yield* inspectRelease(active.releaseId);
+            if (isStale() || isRunning(yield* SubscriptionRef.get(state))) return;
             if (inspected._tag === "repairable") {
               // A pre-CLI runtime cannot start, but its version lets the update flow offer a replacement.
               if ("legacyVersion" in inspected && inspected.legacyVersion !== undefined) {
                 const installedVersion = inspected.legacyVersion;
-                yield* SubscriptionRef.update(state, (current) => ({
-                  ...current,
-                  installedVersion,
-                }));
+                yield* SubscriptionRef.update(state, (current) =>
+                  isStale() || isRunning(current) ? current : { ...current, installedVersion },
+                );
               }
               return yield* inspected.error;
             }
@@ -1755,25 +1764,26 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
                 false,
               );
             }
-            yield* SubscriptionRef.update(
-              state,
-              (current) =>
-                ({
-                  ...current,
-                  source: "managed",
-                  installedVersion: installed.version,
-                  executablePath: installed.executablePath,
-                }) satisfies ProviderInstallState,
+            if (isStale() || isRunning(yield* SubscriptionRef.get(state))) return;
+            yield* SubscriptionRef.update(state, (current) =>
+              isStale() || isRunning(current)
+                ? current
+                : ({
+                    ...current,
+                    source: "managed",
+                    installedVersion: installed.version,
+                    executablePath: installed.executablePath,
+                  } satisfies ProviderInstallState),
             );
           }),
         ),
       );
     }).pipe(
       Effect.catch((cause) =>
-        isLockContentionError(cause)
+        isLockContentionError(cause) || isStale()
           ? Effect.void
           : SubscriptionRef.update(state, (current) =>
-              isRunning(current)
+              isStale() || isRunning(current)
                 ? current
                 : ({
                     ...current,
@@ -1787,7 +1797,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     );
 
     // A startup install prunes when it activates; pruning now could delete the release it is verifying.
-    if (!isRunning(yield* SubscriptionRef.get(state))) yield* pruneInactiveReleases;
+    if (!isStale() && !isRunning(yield* SubscriptionRef.get(state))) yield* pruneInactiveReleases;
   });
 
   if (options.deferStartup) {

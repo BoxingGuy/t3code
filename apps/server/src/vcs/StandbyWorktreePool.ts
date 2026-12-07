@@ -993,7 +993,8 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
       let handedOff = false;
       let worktreeMissing = false;
       let checkoutStarted = false;
-      let checkoutBranch: string | null = null;
+      let attemptedCheckoutBranch: string | null = null;
+      let createdCheckoutBranch: string | null = null;
 
       return yield* Effect.gen(function* () {
         const targetRef = input.startRef === "-" ? "@{-1}" : input.startRef;
@@ -1178,7 +1179,7 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
           const branchFlag = effectiveBranch === claimedEntry.precreatedBranch ? "-B" : "-b";
           const checkoutArgs = ["checkout", "-q", branchFlag, effectiveBranch, targetSha];
           checkoutStarted = true;
-          checkoutBranch = effectiveBranch;
+          attemptedCheckoutBranch = effectiveBranch;
           const checkedOut = yield* executeGit(
             "StandbyWorktreePool.checkoutBranch",
             claimedEntry.path,
@@ -1197,6 +1198,9 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
               ).pipe(Effect.forkIn(scope)),
             );
             return null;
+          }
+          if (effectiveBranch !== claimedEntry.precreatedBranch) {
+            createdCheckoutBranch = effectiveBranch;
           }
 
           if (
@@ -1318,24 +1322,41 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
                   readyByRepo.set(repoKey, claimedEntry);
                   return;
                 }
-                const extraBranch =
-                  checkoutBranch !== null && checkoutBranch !== claimedEntry.precreatedBranch
-                    ? checkoutBranch
+                const confirmedCreatedBranch = createdCheckoutBranch;
+                const unconfirmedAttemptedBranch =
+                  confirmedCreatedBranch === null &&
+                  attemptedCheckoutBranch !== null &&
+                  attemptedCheckoutBranch !== claimedEntry.precreatedBranch
+                    ? attemptedCheckoutBranch
                     : null;
                 runFork(
-                  cleanupUnclaimedWorktree(
-                    claimedEntry.repoRoot,
-                    claimedEntry.path,
-                    claimedEntry.realPath,
-                    claimedEntry.precreatedBranch,
-                  ).pipe(
-                    Effect.andThen(
-                      extraBranch !== null
-                        ? deleteLocalBranchBestEffort(claimedEntry.repoRoot, extraBranch)
-                        : Effect.void,
-                    ),
-                    Effect.forkIn(scope),
-                  ),
+                  Effect.gen(function* () {
+                    let branchToDelete = confirmedCreatedBranch;
+                    if (branchToDelete === null && unconfirmedAttemptedBranch !== null) {
+                      // Only delete an unconfirmed branch if git checkout -b actually attached this
+                      // standby worktree's HEAD to it; pre-existing local branches fail checkout -b
+                      // and never become this worktree's HEAD.
+                      const dirs = yield* resolveGitDirectoriesFast(claimedEntry.path);
+                      const headRaw =
+                        dirs === null
+                          ? null
+                          : yield* fileSystem
+                              .readFileString(path.join(dirs.gitDir, "HEAD"))
+                              .pipe(Effect.orElseSucceed(() => null));
+                      if (headRaw?.trim() === `ref: refs/heads/${unconfirmedAttemptedBranch}`) {
+                        branchToDelete = unconfirmedAttemptedBranch;
+                      }
+                    }
+                    yield* cleanupUnclaimedWorktree(
+                      claimedEntry.repoRoot,
+                      claimedEntry.path,
+                      claimedEntry.realPath,
+                      claimedEntry.precreatedBranch,
+                    );
+                    if (branchToDelete !== null) {
+                      yield* deleteLocalBranchBestEffort(claimedEntry.repoRoot, branchToDelete);
+                    }
+                  }).pipe(Effect.forkIn(scope)),
                 );
               })
             : Effect.void,

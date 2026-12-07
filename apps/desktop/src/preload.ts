@@ -290,7 +290,6 @@ window.addEventListener("languagechange", () => {
 });
 
 const RENDERER_IDLE_COMPACT_EVENT = "t3:renderer-idle-compact";
-const DESKTOP_IDLE_COMPACT_CHANNEL = "t3:desktop:idle-compact";
 const DESKTOP_TOPOLOGY_CHANGED_EVENT = "t3:desktop-topology-changed";
 const invalidateCachedLocalEnvironmentBootstraps = () => {
   cachedLocalEnvironmentBootstraps = undefined;
@@ -306,7 +305,7 @@ window.addEventListener(RENDERER_IDLE_COMPACT_EVENT, () => {
   } catch {
     // Ignore environments where Blink memory cache clearing is unavailable.
   }
-  ipcRenderer.send(DESKTOP_IDLE_COMPACT_CHANNEL);
+  ipcRenderer.send(IpcChannels.DESKTOP_IDLE_COMPACT_CHANNEL);
 });
 
 contextBridge.exposeInMainWorld("desktopBridge", {

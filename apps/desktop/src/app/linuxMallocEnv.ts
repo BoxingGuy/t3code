@@ -27,24 +27,24 @@ export function applyDefaultLinuxMallocEnv(env: NodeJS.ProcessEnv): void {
 }
 
 /**
- * Injects Linux glibc malloc defaults only when unset and emits T3CODE_STRIP_INJECTED_MALLOC_ENV=1
- * whenever T3 supplied those defaults (either here or earlier in DesktopPreReadyPlatform) so the
- * server can strip them from process.env before spawning user terminals or agent tools.
+ * Injects Linux glibc malloc defaults only when unset and records the exact injected key names in
+ * `T3CODE_STRIP_INJECTED_MALLOC_ENV` so the server strips only T3-supplied keys (preserving any
+ * user-specified malloc env vars) before spawning user terminals or agent tools.
  */
 export function resolveLinuxBackendMallocEnv(hostEnv: NodeJS.ProcessEnv): Record<string, string> {
   const patch: Record<string, string> = {};
-  let injectedAny = false;
+  const injectedKeys: Array<DefaultLinuxMallocEnvKey> = [];
   for (const [key, value] of DEFAULT_LINUX_MALLOC_ENV_ENTRIES) {
     const existing = hostEnv[key];
     if (existing === undefined || existing === "") {
       patch[key] = value;
-      injectedAny = true;
+      injectedKeys.push(key);
     } else if (injectedLinuxMallocEnvKeys.has(key) && existing === value) {
-      injectedAny = true;
+      injectedKeys.push(key);
     }
   }
-  if (injectedAny) {
-    patch.T3CODE_STRIP_INJECTED_MALLOC_ENV = "1";
+  if (injectedKeys.length > 0) {
+    patch.T3CODE_STRIP_INJECTED_MALLOC_ENV = injectedKeys.join(",");
   }
   return patch;
 }

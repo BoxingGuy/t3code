@@ -2,8 +2,6 @@
 import * as NodeV8 from "node:v8";
 import * as NodeVM from "node:vm";
 
-export const DESKTOP_IDLE_COMPACT_CHANNEL = "t3:desktop:idle-compact";
-
 const DEFAULT_MAIN_IDLE_COMPACT_DELAY_MS = 20_000;
 const MIN_MAIN_COMPACT_COOLDOWN_MS = 60_000;
 

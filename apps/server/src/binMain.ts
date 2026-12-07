@@ -43,22 +43,28 @@ const SERVER_INJECTED_MALLOC_DEFAULTS: ReadonlyArray<readonly [string, string]> 
 ];
 
 // Desktop injects glibc malloc tuning into the backend process environment on Linux.
-// Glibc reads these once during process init, so clearing our injected defaults from
+// Glibc reads these once during process init, so clearing only the T3-injected defaults from
 // process.env keeps the server's tuning while preventing terminals and agent subprocesses
-// from inheriting MALLOC_ARENA_MAX=2.
+// from inheriting MALLOC_ARENA_MAX=2 and preserving any user-provided keys.
 function stripServerInjectedMallocEnv(): void {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Pre-Effect startup strips Desktop-injected Linux glibc tuning before spawning children.
   if (process.platform !== "linux") return;
-  const shouldStrip = process.env.T3CODE_STRIP_INJECTED_MALLOC_ENV === "1";
-  if (process.env.T3CODE_RESTORE_MALLOC_ENV !== undefined) {
-    delete process.env.T3CODE_RESTORE_MALLOC_ENV;
-  }
-  if (process.env.T3CODE_STRIP_INJECTED_MALLOC_ENV !== undefined) {
+  const rawMarker = process.env.T3CODE_STRIP_INJECTED_MALLOC_ENV;
+  if (rawMarker !== undefined) {
     delete process.env.T3CODE_STRIP_INJECTED_MALLOC_ENV;
   }
-  if (!shouldStrip) return;
+  if (!rawMarker) return;
+  const stripAll = rawMarker === "1";
+  const listedKeys = stripAll
+    ? null
+    : new Set(
+        rawMarker
+          .split(",")
+          .map((key) => key.trim())
+          .filter((key) => key.length > 0),
+      );
   for (const [key, defaultValue] of SERVER_INJECTED_MALLOC_DEFAULTS) {
-    if (process.env[key] === defaultValue) {
+    if ((stripAll || listedKeys?.has(key)) && process.env[key] === defaultValue) {
       delete process.env[key];
     }
   }

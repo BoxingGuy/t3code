@@ -631,6 +631,11 @@ export const triggerWarm = (input: {
               ).pipe(Effect.ignore);
             }
             slot.status = "disposed";
+            const timer = slot.disposeTimer;
+            slot.disposeTimer = null;
+            if (timer !== null) {
+              yield* Fiber.interrupt(timer).pipe(Effect.ignore);
+            }
             yield* Deferred.succeed(slot.ready, null);
             if (activeSlot === slot) activeSlot = null;
             return;
@@ -666,6 +671,11 @@ export const triggerWarm = (input: {
               yield* McpSessionRegistry.revokeActiveMcpProviderSession(mcpId).pipe(Effect.ignore);
             }
             slot.status = "disposed";
+            const timer = slot.disposeTimer;
+            slot.disposeTimer = null;
+            if (timer !== null) {
+              yield* Fiber.interrupt(timer).pipe(Effect.ignore);
+            }
             yield* Deferred.succeed(slot.ready, null);
             if (activeSlot === slot) activeSlot = null;
             return;
@@ -684,6 +694,11 @@ export const triggerWarm = (input: {
                   Effect.gen(function* () {
                     // Close when unclaimed OR disposed (e.g. an in-flight claim was interrupted before slot.opened was set).
                     if (slot.status !== "claimed") {
+                      const timer = slot.disposeTimer;
+                      slot.disposeTimer = null;
+                      if (timer !== null) {
+                        yield* Fiber.interrupt(timer).pipe(Effect.ignore);
+                      }
                       const toClose = localOpened ?? slot.opened;
                       localOpened = null;
                       slot.opened = null;
@@ -827,60 +842,72 @@ export const claimStandby = Effect.fn("ClaudeDraftPrewarmer.claimStandby")(funct
     return yield* recordMiss(basicMismatch);
   }
 
-  // Atomically transfer ownership out of the standby slot and lift claim protection immediately
-  // so subsequent drafts can warm without waiting for any arbitrary cooldown.
-  slot.status = "claimed";
-  slot.reservedByThreadId = input.threadId;
-  activeSlot = null;
-  clearPendingClaim(slot.cwd);
-  const timer = slot.disposeTimer;
-  slot.disposeTimer = null;
-  if (timer !== null) {
-    yield* Fiber.interrupt(timer).pipe(Effect.ignore);
-  }
+  // Atomically transfer ownership out of the standby slot under uninterruptible protection so
+  // interruption during timer teardown, boot wait, or mismatch cleanup never leaks the CLI or MCP token.
+  let handedOff = false;
+  return yield* Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      slot.status = "claimed";
+      slot.reservedByThreadId = input.threadId;
+      activeSlot = null;
+      clearPendingClaim(slot.cwd);
+      const timer = slot.disposeTimer;
+      slot.disposeTimer = null;
+      if (timer !== null) {
+        yield* Fiber.interrupt(timer).pipe(Effect.ignore);
+      }
 
-  const opened = yield* Deferred.await(slot.ready).pipe(
-    Effect.onInterrupt(() => disposeSlotEffect(slot)),
+      const opened = yield* restore(Deferred.await(slot.ready));
+      const mcpId = slot.provisionalMcpSessionId;
+      const typedOpened = opened as StandbyClaudeOpenedQuery<
+        TQuerySession,
+        TProgram,
+        TSelection,
+        TPolicy
+      > | null;
+      const postBootMismatch =
+        typedOpened === null
+          ? "boot_returned_null"
+          : mcpId === undefined
+            ? "missing_mcp_session"
+            : !typedOpened.isAlive()
+              ? "process_dead"
+              : !input.matches(typedOpened)
+                ? (input.mismatchReason?.(typedOpened) ?? "compatibility_mismatch")
+                : null;
+      if (postBootMismatch !== null || typedOpened === null || mcpId === undefined) {
+        slot.status = "disposed";
+        slot.opened = null;
+        slot.provisionalMcpSessionId = undefined;
+        if (typedOpened !== null) {
+          yield* typedOpened.close.pipe(
+            Effect.timeoutOption(Duration.millis(STANDBY_DISPOSE_TIMEOUT_MS)),
+            Effect.ignore,
+          );
+        }
+        if (mcpId !== undefined) {
+          yield* McpSessionRegistry.revokeActiveMcpProviderSession(mcpId).pipe(Effect.ignore);
+        }
+        handedOff = true;
+        return yield* recordMiss(postBootMismatch ?? "compatibility_mismatch");
+      }
+
+      yield* Effect.annotateCurrentSpan({
+        "standby.hit": true,
+        "standby.adoptedSessionId": slot.nativeSessionId !== input.nativeSessionId,
+      });
+      handedOff = true;
+      return {
+        nativeSessionId: slot.nativeSessionId,
+        provisionalThreadId: slot.provisionalThreadId,
+        provisionalMcpSessionId: mcpId,
+        callbacks: slot.callbacks,
+        opened: typedOpened,
+      };
+    }).pipe(
+      Effect.onExit((exit) =>
+        Exit.isFailure(exit) && !handedOff ? disposeSlotEffect(slot) : Effect.void,
+      ),
+    ),
   );
-  const mcpId = slot.provisionalMcpSessionId;
-  const typedOpened = opened as StandbyClaudeOpenedQuery<
-    TQuerySession,
-    TProgram,
-    TSelection,
-    TPolicy
-  > | null;
-  const postBootMismatch =
-    typedOpened === null
-      ? "boot_returned_null"
-      : mcpId === undefined
-        ? "missing_mcp_session"
-        : !typedOpened.isAlive()
-          ? "process_dead"
-          : !input.matches(typedOpened)
-            ? (input.mismatchReason?.(typedOpened) ?? "compatibility_mismatch")
-            : null;
-  if (postBootMismatch !== null || typedOpened === null || mcpId === undefined) {
-    if (typedOpened !== null) {
-      yield* typedOpened.close.pipe(
-        Effect.timeoutOption(Duration.millis(STANDBY_DISPOSE_TIMEOUT_MS)),
-        Effect.ignore,
-      );
-    }
-    if (mcpId !== undefined) {
-      yield* McpSessionRegistry.revokeActiveMcpProviderSession(mcpId).pipe(Effect.ignore);
-    }
-    return yield* recordMiss(postBootMismatch ?? "compatibility_mismatch");
-  }
-
-  yield* Effect.annotateCurrentSpan({
-    "standby.hit": true,
-    "standby.adoptedSessionId": slot.nativeSessionId !== input.nativeSessionId,
-  });
-  return {
-    nativeSessionId: slot.nativeSessionId,
-    provisionalThreadId: slot.provisionalThreadId,
-    provisionalMcpSessionId: mcpId,
-    callbacks: slot.callbacks,
-    opened: typedOpened,
-  };
 });

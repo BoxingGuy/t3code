@@ -7,6 +7,7 @@ import * as Scope from "effect/Scope";
 
 import * as DesktopIdleHeapCompaction from "../app/desktopIdleHeapCompaction.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
+import * as IpcChannels from "./channels.ts";
 
 export interface DesktopIpcInvokeEvent {
   readonly sender: { readonly id: number };
@@ -199,8 +200,8 @@ export const layer = (ipcMain: DesktopIpcMain) =>
       const runPromise = Effect.runPromiseWith(context);
       yield* Effect.acquireRelease(
         Effect.sync(() => {
-          ipcMain.removeAllListeners(DesktopIdleHeapCompaction.DESKTOP_IDLE_COMPACT_CHANNEL);
-          ipcMain.on(DesktopIdleHeapCompaction.DESKTOP_IDLE_COMPACT_CHANNEL, (event) => {
+          ipcMain.removeAllListeners(IpcChannels.DESKTOP_IDLE_COMPACT_CHANNEL);
+          ipcMain.on(IpcChannels.DESKTOP_IDLE_COMPACT_CHANNEL, (event) => {
             void runPromise(isTrustedSender(event)).then(
               (trusted) => {
                 if (trusted) {
@@ -213,7 +214,7 @@ export const layer = (ipcMain: DesktopIpcMain) =>
         }),
         () =>
           Effect.sync(() => {
-            ipcMain.removeAllListeners(DesktopIdleHeapCompaction.DESKTOP_IDLE_COMPACT_CHANNEL);
+            ipcMain.removeAllListeners(IpcChannels.DESKTOP_IDLE_COMPACT_CHANNEL);
           }),
       );
       return make(ipcMain, isTrustedSender);

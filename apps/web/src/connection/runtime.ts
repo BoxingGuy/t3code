@@ -12,6 +12,7 @@ import { Atom } from "effect/reactivity";
 
 import { isGuestPage } from "../guestPage";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
+import { readPrimaryEnvironmentTarget } from "../environments/primary/target";
 
 import * as Runtime from "../lib/runtime";
 import * as BackgroundActivityReporter from "../lib/backgroundActivityReporter";
@@ -57,6 +58,14 @@ const layerProvidedClientConnection = layerSnapshotLoader.pipe(
     Connection.layerWithOptions({
       ...WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS,
       pingInterval: "10 seconds",
+      isDirectDesktopPrimary: (connection) => {
+        if (connection.target._tag !== "PrimaryConnectionTarget") return false;
+        const primary = readPrimaryEnvironmentTarget();
+        return (
+          primary?.source === "desktop-managed" &&
+          primary.target.wsBaseUrl === connection.target.wsBaseUrl
+        );
+      },
     }),
   ),
   Layer.provideMerge(

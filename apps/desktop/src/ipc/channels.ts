@@ -160,3 +160,4 @@ export const RESTART_AUDIO_SERVICE_CHANNEL = "desktop:restart-audio-service";
 export const START_FILE_DRAG_CHANNEL = "desktop:start-file-drag";
 export const LOCAL_ENVIRONMENT_TOPOLOGY_CHANGED_CHANNEL =
   "desktop:local-environment-topology-changed";
+export const DESKTOP_IDLE_COMPACT_CHANNEL = "t3:desktop:idle-compact";
