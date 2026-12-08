@@ -625,23 +625,12 @@ export const triggerWarm = (input: {
                 capabilities,
                 subagent: false,
               });
+              if (issued !== undefined) {
+                slot.provisionalMcpSessionId = issued.config.providerSessionId;
+              }
               if (issued === undefined || isSlotDisposed(slot)) {
-                if (issued !== undefined) {
-                  yield* McpSessionRegistry.revokeActiveMcpProviderSession(
-                    issued.config.providerSessionId,
-                  ).pipe(Effect.ignore);
-                }
-                slot.status = "disposed";
-                const timer = slot.disposeTimer;
-                slot.disposeTimer = null;
-                if (timer !== null) {
-                  yield* Fiber.interrupt(timer).pipe(Effect.ignore);
-                }
-                yield* Deferred.succeed(slot.ready, null);
-                if (activeSlot === slot) activeSlot = null;
                 return;
               }
-              slot.provisionalMcpSessionId = issued.config.providerSessionId;
 
               localOpened = yield* adapter
                 .openStandbyQuery({
@@ -658,29 +647,6 @@ export const triggerWarm = (input: {
                 .pipe(Effect.orElseSucceed(() => null));
 
               if (localOpened === null || isSlotDisposed(slot) || !localOpened.isAlive()) {
-                const toClose = localOpened;
-                localOpened = null;
-                if (toClose !== null) {
-                  yield* toClose.close.pipe(
-                    Effect.timeoutOption(Duration.millis(STANDBY_DISPOSE_TIMEOUT_MS)),
-                    Effect.ignore,
-                  );
-                }
-                const mcpId = slot.provisionalMcpSessionId;
-                slot.provisionalMcpSessionId = undefined;
-                if (mcpId !== undefined) {
-                  yield* McpSessionRegistry.revokeActiveMcpProviderSession(mcpId).pipe(
-                    Effect.ignore,
-                  );
-                }
-                slot.status = "disposed";
-                const timer = slot.disposeTimer;
-                slot.disposeTimer = null;
-                if (timer !== null) {
-                  yield* Fiber.interrupt(timer).pipe(Effect.ignore);
-                }
-                yield* Deferred.succeed(slot.ready, null);
-                if (activeSlot === slot) activeSlot = null;
                 return;
               }
 
@@ -691,12 +657,13 @@ export const triggerWarm = (input: {
                 const opened = localOpened;
                 localOpened = null;
                 slot.opened = opened;
-                if (slot.status === "warming") {
-                  slot.status = "ready";
-                }
                 const delivered = Deferred.doneUnsafe(slot.ready, Exit.succeed(opened));
                 publishedOpened = delivered;
-                if (!delivered) {
+                if (delivered) {
+                  if (slot.status === "warming") {
+                    slot.status = "ready";
+                  }
+                } else {
                   localOpened = opened;
                   if (slot.opened === opened) {
                     slot.opened = null;
@@ -716,6 +683,12 @@ export const triggerWarm = (input: {
                         // Close when unclaimed, disposed, or exited before publishing `localOpened`
                         // into `slot.ready` (even if a concurrent claimant already set `claimed`).
                         if (!publishedOpened || slot.status !== "claimed") {
+                          if (slot.status !== "claimed") {
+                            slot.status = "disposed";
+                          }
+                          if (activeSlot === slot) {
+                            activeSlot = null;
+                          }
                           const timer = slot.disposeTimer;
                           slot.disposeTimer = null;
                           if (timer !== null) {

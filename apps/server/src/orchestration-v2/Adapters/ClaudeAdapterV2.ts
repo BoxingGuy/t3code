@@ -8020,9 +8020,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         let reportedStartupPhase: string | undefined;
         const reportStartupPhase = Effect.fn("ClaudeAdapterV2.reportStartupPhase")(function* (
           requested: string | undefined,
+          options?: { readonly force?: boolean },
         ) {
           const phase = requested ?? (nextTurnLaunches() ? "launch" : undefined);
-          if (phase === reportedStartupPhase) return;
+          if (options?.force !== true && phase === reportedStartupPhase) return;
           reportedStartupPhase = phase;
           yield* emitProviderEvent({
             type: "provider_session.updated",
@@ -16022,6 +16023,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 standbyOwnership = { _tag: "installed" };
                 return context;
               });
+              if (claimedStandby !== null) {
+                // `provider-session.attached` published `startupPhase: "launch"` while
+                // `reportedStartupPhase` stayed undefined; force-clear it now that the warm CLI is live.
+                yield* reportStartupPhase(undefined, { force: true });
+              }
               return { closed, context, effectiveNativeThreadId, querySession };
             },
           ).pipe(
