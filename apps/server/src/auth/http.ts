@@ -11,7 +11,12 @@ import {
   EnvironmentHttpForbiddenError,
   EnvironmentInternalError,
   type EnvironmentInternalErrorReason,
+  EnvironmentMismatchError,
   EnvironmentOperationForbiddenError,
+  EnvironmentProxyAccessError,
+  EnvironmentProxySignInRequiredError,
+  EnvironmentProxyVerifierUnavailableError,
+  EnvironmentRateLimitedError,
   EnvironmentRequestInvalidError,
   type EnvironmentRequestInvalidReason,
   EnvironmentResourceNotFoundError,
@@ -115,6 +120,23 @@ export function failEnvironmentAuthInvalid(
     ),
   );
 }
+
+/** The documented answer for each way the identity gateway's sign-in decides a request. */
+const failEnvironmentProxy =
+  /* Request instrumentation already owns the span; keep this helper in that context. */
+  Effect.fnUntraced(function* (error: EnvironmentAuth.ServerAuthProxyError) {
+    const traceId = yield* currentEnvironmentTraceId;
+    switch (error.code) {
+      case "proxy_sign_in_required":
+      case "session_ended":
+        return yield* new EnvironmentProxySignInRequiredError({ code: error.code, traceId });
+      case "proxy_access_denied":
+      case "proxy_required":
+        return yield* new EnvironmentProxyAccessError({ code: error.code, traceId });
+      case "proxy_verifier_unavailable":
+        return yield* new EnvironmentProxyVerifierUnavailableError({ code: error.code, traceId });
+    }
+  });
 
 export function failEnvironmentInvalidRequest(reason: EnvironmentRequestInvalidReason) {
   return currentEnvironmentTraceId.pipe(
@@ -259,6 +281,7 @@ export const layerAuthenticatedAuth = Layer.effect(
         const request = yield* HttpServerRequest.HttpServerRequest;
         const startTime = yield* Clock.currentTimeNanos;
         const session = yield* serverAuth.authenticateHttpRequest(request).pipe(
+          Effect.catchTags({ ServerAuthProxyError: failEnvironmentProxy }),
           Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
             failEnvironmentAuthInvalid(
               EnvironmentAuth.serverAuthCredentialReason(error),
@@ -421,6 +444,7 @@ export const layer = HttpApiBuilder.group(
                 args.payload.subject_token,
                 proof.thumbprint,
                 proof.consume,
+                request,
               );
             }
             return yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
@@ -440,6 +464,7 @@ export const layer = HttpApiBuilder.group(
             );
           },
           traceRelayRequest,
+          Effect.catchTags({ ServerAuthProxyError: failEnvironmentProxy }),
           Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
             failEnvironmentAuthInvalid(
               EnvironmentAuth.serverAuthCredentialReason(error),
@@ -464,6 +489,89 @@ export const layer = HttpApiBuilder.group(
           ),
           Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
             failEnvironmentInternal("access_token_issuance_failed", error),
+          ),
+        ),
+      )
+      .handle(
+        "proxySession",
+        Effect.fn("environment.auth.proxySession")(
+          function* (args) {
+            yield* annotateEnvironmentRequest(args.endpoint.name);
+            const request = yield* HttpServerRequest.HttpServerRequest;
+            yield* appendCredentialResponseHeaders;
+            return yield* serverAuth.createProxySession(
+              request,
+              args.payload,
+              deriveAuthClientMetadata({
+                request,
+                ...(args.payload.client === undefined ? {} : { presented: args.payload.client }),
+              }),
+            );
+          },
+          Effect.catchTags({
+            ServerAuthProxyError: failEnvironmentProxy,
+            ServerAuthProxySessionRequestError: (error) =>
+              error.reason === "environment_mismatch"
+                ? currentEnvironmentTraceId.pipe(
+                    Effect.flatMap((traceId) =>
+                      Effect.fail(
+                        new EnvironmentMismatchError({ code: "environment_mismatch", traceId }),
+                      ),
+                    ),
+                  )
+                : failEnvironmentInvalidRequest(error.reason),
+            ServerAuthRateLimitedError: (error) =>
+              HttpEffect.appendPreResponseHandler((_request, response) =>
+                Effect.succeed(
+                  HttpServerResponse.setHeader(
+                    response,
+                    "retry-after",
+                    String(error.retryAfterSeconds),
+                  ),
+                ),
+              ).pipe(
+                Effect.andThen(currentEnvironmentTraceId),
+                Effect.flatMap((traceId) =>
+                  Effect.fail(
+                    new EnvironmentRateLimitedError({
+                      code: "rate_limited",
+                      retryAfterSeconds: error.retryAfterSeconds,
+                      traceId,
+                    }),
+                  ),
+                ),
+              ),
+            // The only credential this route reads is the device's proof.
+            ServerAuthInvalidCredentialError: (error) =>
+              appendDpopChallengeHeader.pipe(
+                Effect.andThen(
+                  failEnvironmentAuthInvalid(
+                    "invalid_credential",
+                    EnvironmentAuth.serverAuthDpopFailureReason(error),
+                  ),
+                ),
+              ),
+          }),
+          Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
+            failEnvironmentInternal("access_token_issuance_failed", error),
+          ),
+        ),
+      )
+      .handle(
+        "revokeProxySession",
+        Effect.fn("environment.auth.revokeProxySession")(
+          function* (args) {
+            yield* annotateEnvironmentRequest(args.endpoint.name);
+            yield* serverAuth.revokeOwnProxySession(yield* EnvironmentAuthenticatedPrincipal);
+          },
+          Effect.catchTags({
+            ServerAuthProxySessionRequestError: (error) =>
+              failEnvironmentInvalidRequest(
+                error.reason === "environment_mismatch" ? "invalid_command" : error.reason,
+              ),
+          }),
+          Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
+            failEnvironmentInternal("client_session_revoke_failed", error),
           ),
         ),
       )
