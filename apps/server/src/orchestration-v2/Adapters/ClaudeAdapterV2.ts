@@ -15666,6 +15666,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           ): Effect.Effect<void> =>
             Effect.uninterruptible(
               Effect.gen(function* () {
+                candidate.callbacks.current = null;
                 yield* candidate.opened.close.pipe(
                   Effect.timeoutOption(Duration.seconds(5)),
                   Effect.ignore,

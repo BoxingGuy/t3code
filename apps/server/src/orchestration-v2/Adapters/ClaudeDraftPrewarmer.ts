@@ -684,15 +684,32 @@ export const triggerWarm = (input: {
                 return;
               }
 
-              slot.opened = localOpened;
-              if (slot.status === "warming") {
-                slot.status = "ready";
+              const published = yield* Effect.sync(() => {
+                if (isSlotDisposed(slot) || localOpened === null) {
+                  return false;
+                }
+                const opened = localOpened;
+                localOpened = null;
+                slot.opened = opened;
+                if (slot.status === "warming") {
+                  slot.status = "ready";
+                }
+                const delivered = Deferred.doneUnsafe(slot.ready, Exit.succeed(opened));
+                publishedOpened = delivered;
+                if (!delivered) {
+                  localOpened = opened;
+                  if (slot.opened === opened) {
+                    slot.opened = null;
+                  }
+                }
+                return delivered;
+              });
+              if (!published) {
+                return;
               }
-              yield* Deferred.succeed(slot.ready, localOpened);
-              publishedOpened = true;
             }).pipe(
               Effect.onExit((exit) =>
-                exit._tag === "Success" && !isSlotDisposed(slot)
+                exit._tag === "Success" && publishedOpened && !isSlotDisposed(slot)
                   ? Effect.void
                   : Effect.uninterruptible(
                       Effect.gen(function* () {
