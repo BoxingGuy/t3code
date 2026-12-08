@@ -1644,7 +1644,6 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
               "Stop Antigravity sessions and sign-in flows before removing its managed runtime.",
             );
           }
-          mutationGeneration += 1;
           if ((yield* fs.exists(managedDirectory)) || (yield* isSymlink(managedDirectory))) {
             const homeDirectory = yield* HostProcess.HomeDirectory;
             yield* withManagedLock(
@@ -1682,11 +1681,14 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
                     yield* unlockDirectoryTree(versionsDirectory);
                   }
                 }
+                mutationGeneration += 1;
                 yield* fs
                   .remove(managedDirectory, { recursive: true, force: true })
                   .pipe(retryWhileWindowsHoldsHandles);
               }),
             );
+          } else {
+            mutationGeneration += 1;
           }
           yield* SubscriptionRef.update(
             state,
@@ -1715,9 +1717,9 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     ),
   );
 
+  const scheduledDiscoveryGeneration = mutationGeneration;
   const runStartupDiscovery = Effect.gen(function* () {
-    const discoveryGeneration = mutationGeneration;
-    const isStale = () => discoveryGeneration !== mutationGeneration;
+    const isStale = () => scheduledDiscoveryGeneration !== mutationGeneration;
     yield* Effect.gen(function* () {
       if (isStale() || isRunning(yield* SubscriptionRef.get(state))) return;
       const canRemove =

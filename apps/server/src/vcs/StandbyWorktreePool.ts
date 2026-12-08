@@ -990,11 +990,13 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
         }
       };
 
-      let handedOff = false;
-      let worktreeMissing = false;
-      let checkoutStarted = false;
-      let attemptedCheckoutBranch: string | null = null;
-      let createdCheckoutBranch: string | null = null;
+      type ClaimPhase =
+        | { readonly _tag: "untouched" }
+        | { readonly _tag: "missing" }
+        | { readonly _tag: "checkout-attempted"; readonly branch: string }
+        | { readonly _tag: "checkout-created"; readonly branch: string }
+        | { readonly _tag: "handed-off" };
+      let claimPhase: ClaimPhase = { _tag: "untouched" };
 
       return yield* Effect.gen(function* () {
         const targetRef = input.startRef === "-" ? "@{-1}" : input.startRef;
@@ -1029,7 +1031,7 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
         );
 
         if (!worktreeGitExists) {
-          worktreeMissing = true;
+          claimPhase = { _tag: "missing" };
           releasePendingClaimOnAbort();
           yield* ClaudeDraftPrewarmer.disposeStandbyForCwd(claimedEntry.path);
           yield* ClaudeDraftPrewarmer.disposeStandbyForCwd(claimedEntry.realPath);
@@ -1178,8 +1180,7 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
 
           const branchFlag = effectiveBranch === claimedEntry.precreatedBranch ? "-B" : "-b";
           const checkoutArgs = ["checkout", "-q", branchFlag, effectiveBranch, targetSha];
-          checkoutStarted = true;
-          attemptedCheckoutBranch = effectiveBranch;
+          claimPhase = { _tag: "checkout-attempted", branch: effectiveBranch };
           const checkedOut = yield* executeGit(
             "StandbyWorktreePool.checkoutBranch",
             claimedEntry.path,
@@ -1200,7 +1201,7 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
             return null;
           }
           if (effectiveBranch !== claimedEntry.precreatedBranch) {
-            createdCheckoutBranch = effectiveBranch;
+            claimPhase = { _tag: "checkout-created", branch: effectiveBranch };
           }
 
           if (
@@ -1227,13 +1228,13 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
             input.onWorktreeClaimed(claimedEntry.path, effectiveBranch).pipe(
               Effect.tap(() =>
                 Effect.sync(() => {
-                  handedOff = true;
+                  claimPhase = { _tag: "handed-off" };
                 }),
               ),
             ),
           );
         } else {
-          handedOff = true;
+          claimPhase = { _tag: "handed-off" };
         }
 
         const prewrittenBaseMatches =
@@ -1310,24 +1311,19 @@ export const makeStandbyWorktreePool = Effect.fn("StandbyWorktreePool.make")(fun
         };
       }).pipe(
         Effect.onExit((exit) =>
-          Exit.isFailure(exit) && !handedOff
+          Exit.isFailure(exit) && claimPhase._tag !== "handed-off"
             ? Effect.sync(() => {
                 releasePendingClaimOnAbort();
-                if (
-                  !checkoutStarted &&
-                  !worktreeMissing &&
-                  !disposed &&
-                  !readyByRepo.has(repoKey)
-                ) {
+                if (claimPhase._tag === "untouched" && !disposed && !readyByRepo.has(repoKey)) {
                   readyByRepo.set(repoKey, claimedEntry);
                   return;
                 }
-                const confirmedCreatedBranch = createdCheckoutBranch;
+                const confirmedCreatedBranch =
+                  claimPhase._tag === "checkout-created" ? claimPhase.branch : null;
                 const unconfirmedAttemptedBranch =
-                  confirmedCreatedBranch === null &&
-                  attemptedCheckoutBranch !== null &&
-                  attemptedCheckoutBranch !== claimedEntry.precreatedBranch
-                    ? attemptedCheckoutBranch
+                  claimPhase._tag === "checkout-attempted" &&
+                  claimPhase.branch !== claimedEntry.precreatedBranch
+                    ? claimPhase.branch
                     : null;
                 runFork(
                   Effect.gen(function* () {

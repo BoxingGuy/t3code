@@ -15677,8 +15677,24 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 }
               }),
             );
-          let unownedClaimedStandby: ClaimedClaudeStandby | null = null;
-          let unownedClaimedStandbyMcpRebound = false;
+          type StandbyOwnership =
+            | { readonly _tag: "none" }
+            | {
+                readonly _tag: "claimed";
+                readonly candidate: ClaimedClaudeStandby;
+                readonly mcpRebound: boolean;
+              }
+            | { readonly _tag: "installed" };
+          let standbyOwnership: StandbyOwnership = { _tag: "none" };
+          const disposeCurrentStandby = (): Effect.Effect<void> =>
+            Effect.uninterruptible(
+              Effect.suspend(() => {
+                if (standbyOwnership._tag !== "claimed") return Effect.void;
+                const { candidate, mcpRebound } = standbyOwnership;
+                standbyOwnership = { _tag: "none" };
+                return disposeUnownedStandby(candidate, mcpRebound);
+              }),
+            );
           const { closed, context, effectiveNativeThreadId, querySession } = yield* Effect.gen(
             function* () {
               let claimedStandby: ClaimedClaudeStandby | null = null;
@@ -15765,9 +15781,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     !shouldResume && !hasPersistedProviderTurn && turnInput.resume !== true,
                   matches: (opened) => getStandbyMismatch(opened) === null,
                   mismatchReason: getStandbyMismatch,
+                  onClaimed: (claimed) => {
+                    standbyOwnership = {
+                      _tag: "claimed",
+                      candidate: claimed,
+                      mcpRebound: false,
+                    };
+                  },
                 });
-                unownedClaimedStandby = candidate;
-                unownedClaimedStandbyMcpRebound = false;
                 if (
                   candidate !== null &&
                   candidate.opened.selection.queryIdentity !== compiledSelection.queryIdentity
@@ -15786,10 +15807,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     Effect.isSuccess,
                   );
                   if (!switched) {
-                    const failedCandidate = candidate;
                     candidate = null;
-                    unownedClaimedStandby = null;
-                    yield* disposeUnownedStandby(failedCandidate, false);
+                    yield* disposeCurrentStandby();
                   }
                 }
                 if (candidate !== null) {
@@ -15799,12 +15818,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     mcpSession.providerSessionId,
                   );
                   if (!rebound) {
-                    const failedCandidate = candidate;
                     candidate = null;
-                    unownedClaimedStandby = null;
-                    yield* disposeUnownedStandby(failedCandidate, false);
+                    yield* disposeCurrentStandby();
                   } else {
-                    unownedClaimedStandbyMcpRebound = true;
+                    standbyOwnership = {
+                      _tag: "claimed",
+                      candidate,
+                      mcpRebound: true,
+                    };
                     PortScanner.aliasAgentThread(candidate.provisionalThreadId, turnInput.threadId);
                     candidate.callbacks.current = {
                       canUseTool,
@@ -15987,7 +16008,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       pendingStandbyTitleSync: true,
                     }),
               };
-              // One step, so the replaced process cannot exit between the install and the handoff.
+              // One step, so the replaced process cannot exit between the install and the handoff
+              // and an interrupt right after Ref.update cannot dispose the now-installed standby.
               yield* Ref.update(queryContext, (replaced) => {
                 if (replaced !== null) {
                   replaced.handedOffSubagents = new Set(
@@ -15996,19 +16018,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     ),
                   );
                 }
+                standbyOwnership = { _tag: "installed" };
                 return context;
               });
-              unownedClaimedStandby = null;
               return { closed, context, effectiveNativeThreadId, querySession };
             },
           ).pipe(
-            Effect.onExit((exit) => {
-              if (!Exit.isFailure(exit) || unownedClaimedStandby === null) return Effect.void;
-              const leaked = unownedClaimedStandby;
-              const mcpRebound = unownedClaimedStandbyMcpRebound;
-              unownedClaimedStandby = null;
-              return disposeUnownedStandby(leaked, mcpRebound);
-            }),
+            Effect.onExit((exit) => (Exit.isFailure(exit) ? disposeCurrentStandby() : Effect.void)),
           );
           if (shouldResume) {
             yield* markOpenedNativeThread(effectiveNativeThreadId);

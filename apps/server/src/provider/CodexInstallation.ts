@@ -939,9 +939,9 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
     ),
   );
 
+  const scheduledDiscoveryGeneration = mutationGeneration;
   const runStartupDiscovery = Effect.gen(function* () {
-    const discoveryGeneration = mutationGeneration;
-    const isStale = () => discoveryGeneration !== mutationGeneration;
+    const isStale = () => scheduledDiscoveryGeneration !== mutationGeneration;
     yield* Effect.gen(function* () {
       if (isStale() || isRunning(yield* SubscriptionRef.get(state))) return;
       // Shared-home installs do not refresh parent mtimes; remove only staging directories far older than the 45-minute download cap.

@@ -599,130 +599,138 @@ export const triggerWarm = (input: {
         yield* disposeSlotEffect(activeSlot);
       }
       if (myGeneration !== warmGeneration) return;
-      activeSlot = slot;
 
-      slot.disposeTimer = yield* scheduleSlotDisposeTimer(slot, scope);
+      // Attach both fibers and publish activeSlot atomically without interruption so no concurrent
+      // claim or dispose can observe a partially-wired slot across yields.
+      yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          if (myGeneration !== warmGeneration) return;
+          slot.disposeTimer = yield* scheduleSlotDisposeTimer(slot, scope);
+          slot.bootFiber = yield* Effect.gen(function* () {
+            let localOpened: StandbyClaudeOpenedQuery | null = null;
+            let publishedOpened = false;
+            return yield* Effect.gen(function* () {
+              const capabilities = new Set<
+                import("../../mcp/McpInvocationContext.ts").McpCapability
+              >(["orchestration", "worktree", "pull-requests", "issues"]);
+              if (mcpCaps.browserToolsAvailable) capabilities.add("preview");
+              if (mcpCaps.deviceToolsAvailable) capabilities.add("device");
+              if (mcpCaps.backgroundWaitAvailable) capabilities.add("background-wait");
 
-      slot.bootFiber = yield* Effect.gen(function* () {
-        let localOpened: StandbyClaudeOpenedQuery | null = null;
-        return yield* Effect.gen(function* () {
-          const capabilities = new Set<import("../../mcp/McpInvocationContext.ts").McpCapability>([
-            "orchestration",
-            "worktree",
-            "pull-requests",
-            "issues",
-          ]);
-          if (mcpCaps.browserToolsAvailable) capabilities.add("preview");
-          if (mcpCaps.deviceToolsAvailable) capabilities.add("device");
-          if (mcpCaps.backgroundWaitAvailable) capabilities.add("background-wait");
+              const issued = yield* McpSessionRegistry.issueActiveMcpCredential({
+                threadId: provisionalThreadId,
+                providerInstanceId: input.modelSelection.instanceId,
+                projectId: input.projectId,
+                browserToolsAvailable: mcpCaps.browserToolsAvailable,
+                capabilities,
+                subagent: false,
+              });
+              if (issued === undefined || isSlotDisposed(slot)) {
+                if (issued !== undefined) {
+                  yield* McpSessionRegistry.revokeActiveMcpProviderSession(
+                    issued.config.providerSessionId,
+                  ).pipe(Effect.ignore);
+                }
+                slot.status = "disposed";
+                const timer = slot.disposeTimer;
+                slot.disposeTimer = null;
+                if (timer !== null) {
+                  yield* Fiber.interrupt(timer).pipe(Effect.ignore);
+                }
+                yield* Deferred.succeed(slot.ready, null);
+                if (activeSlot === slot) activeSlot = null;
+                return;
+              }
+              slot.provisionalMcpSessionId = issued.config.providerSessionId;
 
-          const issued = yield* McpSessionRegistry.issueActiveMcpCredential({
-            threadId: provisionalThreadId,
-            providerInstanceId: input.modelSelection.instanceId,
-            projectId: input.projectId,
-            browserToolsAvailable: mcpCaps.browserToolsAvailable,
-            capabilities,
-            subagent: false,
-          });
-          if (issued === undefined || isSlotDisposed(slot)) {
-            if (issued !== undefined) {
-              yield* McpSessionRegistry.revokeActiveMcpProviderSession(
-                issued.config.providerSessionId,
-              ).pipe(Effect.ignore);
-            }
-            slot.status = "disposed";
-            const timer = slot.disposeTimer;
-            slot.disposeTimer = null;
-            if (timer !== null) {
-              yield* Fiber.interrupt(timer).pipe(Effect.ignore);
-            }
-            yield* Deferred.succeed(slot.ready, null);
-            if (activeSlot === slot) activeSlot = null;
-            return;
-          }
-          slot.provisionalMcpSessionId = issued.config.providerSessionId;
+              localOpened = yield* adapter
+                .openStandbyQuery({
+                  projectId: input.projectId,
+                  cwd: resolvedCwd,
+                  nativeSessionId,
+                  provisionalThreadId,
+                  provisionalMcpConfig: issued.config,
+                  modelSelection: input.modelSelection,
+                  runtimeMode: input.runtimeMode,
+                  settings: input.settings,
+                  callbacks,
+                })
+                .pipe(Effect.orElseSucceed(() => null));
 
-          localOpened = yield* adapter
-            .openStandbyQuery({
-              projectId: input.projectId,
-              cwd: resolvedCwd,
-              nativeSessionId,
-              provisionalThreadId,
-              provisionalMcpConfig: issued.config,
-              modelSelection: input.modelSelection,
-              runtimeMode: input.runtimeMode,
-              settings: input.settings,
-              callbacks,
-            })
-            .pipe(Effect.orElseSucceed(() => null));
+              if (localOpened === null || isSlotDisposed(slot) || !localOpened.isAlive()) {
+                const toClose = localOpened;
+                localOpened = null;
+                if (toClose !== null) {
+                  yield* toClose.close.pipe(
+                    Effect.timeoutOption(Duration.millis(STANDBY_DISPOSE_TIMEOUT_MS)),
+                    Effect.ignore,
+                  );
+                }
+                const mcpId = slot.provisionalMcpSessionId;
+                slot.provisionalMcpSessionId = undefined;
+                if (mcpId !== undefined) {
+                  yield* McpSessionRegistry.revokeActiveMcpProviderSession(mcpId).pipe(
+                    Effect.ignore,
+                  );
+                }
+                slot.status = "disposed";
+                const timer = slot.disposeTimer;
+                slot.disposeTimer = null;
+                if (timer !== null) {
+                  yield* Fiber.interrupt(timer).pipe(Effect.ignore);
+                }
+                yield* Deferred.succeed(slot.ready, null);
+                if (activeSlot === slot) activeSlot = null;
+                return;
+              }
 
-          if (localOpened === null || isSlotDisposed(slot) || !localOpened.isAlive()) {
-            const toClose = localOpened;
-            localOpened = null;
-            if (toClose !== null) {
-              yield* toClose.close.pipe(
-                Effect.timeoutOption(Duration.millis(STANDBY_DISPOSE_TIMEOUT_MS)),
-                Effect.ignore,
-              );
-            }
-            const mcpId = slot.provisionalMcpSessionId;
-            slot.provisionalMcpSessionId = undefined;
-            if (mcpId !== undefined) {
-              yield* McpSessionRegistry.revokeActiveMcpProviderSession(mcpId).pipe(Effect.ignore);
-            }
-            slot.status = "disposed";
-            const timer = slot.disposeTimer;
-            slot.disposeTimer = null;
-            if (timer !== null) {
-              yield* Fiber.interrupt(timer).pipe(Effect.ignore);
-            }
-            yield* Deferred.succeed(slot.ready, null);
-            if (activeSlot === slot) activeSlot = null;
-            return;
-          }
-
-          slot.opened = localOpened;
-          if (slot.status === "warming") {
-            slot.status = "ready";
-          }
-          yield* Deferred.succeed(slot.ready, localOpened);
-        }).pipe(
-          Effect.onExit((exit) =>
-            exit._tag === "Success" && !isSlotDisposed(slot)
-              ? Effect.void
-              : Effect.uninterruptible(
-                  Effect.gen(function* () {
-                    // Close when unclaimed OR disposed (e.g. an in-flight claim was interrupted before slot.opened was set).
-                    if (slot.status !== "claimed") {
-                      const timer = slot.disposeTimer;
-                      slot.disposeTimer = null;
-                      if (timer !== null) {
-                        yield* Fiber.interrupt(timer).pipe(Effect.ignore);
-                      }
-                      const toClose = localOpened ?? slot.opened;
-                      localOpened = null;
-                      slot.opened = null;
-                      if (toClose !== null) {
-                        yield* toClose.close.pipe(
-                          Effect.timeoutOption(Duration.millis(STANDBY_DISPOSE_TIMEOUT_MS)),
-                          Effect.ignore,
-                        );
-                      }
-                      const mcpId = slot.provisionalMcpSessionId;
-                      slot.provisionalMcpSessionId = undefined;
-                      if (mcpId !== undefined) {
-                        yield* McpSessionRegistry.revokeActiveMcpProviderSession(mcpId).pipe(
-                          Effect.ignore,
-                        );
-                      }
-                    }
-                    yield* Deferred.succeed(slot.ready, null).pipe(Effect.ignore);
-                    if (activeSlot === slot) activeSlot = null;
-                  }),
-                ),
-          ),
-        );
-      }).pipe(Effect.ignore, Effect.forkIn(scope));
+              slot.opened = localOpened;
+              if (slot.status === "warming") {
+                slot.status = "ready";
+              }
+              yield* Deferred.succeed(slot.ready, localOpened);
+              publishedOpened = true;
+            }).pipe(
+              Effect.onExit((exit) =>
+                exit._tag === "Success" && !isSlotDisposed(slot)
+                  ? Effect.void
+                  : Effect.uninterruptible(
+                      Effect.gen(function* () {
+                        // Close when unclaimed, disposed, or exited before publishing `localOpened`
+                        // into `slot.ready` (even if a concurrent claimant already set `claimed`).
+                        if (!publishedOpened || slot.status !== "claimed") {
+                          const timer = slot.disposeTimer;
+                          slot.disposeTimer = null;
+                          if (timer !== null) {
+                            yield* Fiber.interrupt(timer).pipe(Effect.ignore);
+                          }
+                          const toClose = localOpened ?? slot.opened;
+                          localOpened = null;
+                          slot.opened = null;
+                          if (toClose !== null) {
+                            yield* toClose.close.pipe(
+                              Effect.timeoutOption(Duration.millis(STANDBY_DISPOSE_TIMEOUT_MS)),
+                              Effect.ignore,
+                            );
+                          }
+                          const mcpId = slot.provisionalMcpSessionId;
+                          slot.provisionalMcpSessionId = undefined;
+                          if (mcpId !== undefined) {
+                            yield* McpSessionRegistry.revokeActiveMcpProviderSession(mcpId).pipe(
+                              Effect.ignore,
+                            );
+                          }
+                        }
+                        yield* Deferred.succeed(slot.ready, null).pipe(Effect.ignore);
+                        if (activeSlot === slot) activeSlot = null;
+                      }),
+                    ),
+              ),
+            );
+          }).pipe(Effect.ignore, Effect.forkIn(scope));
+          activeSlot = slot;
+        }),
+      );
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
@@ -788,6 +796,13 @@ export const claimStandby = Effect.fn("ClaudeDraftPrewarmer.claimStandby")(funct
   readonly mismatchReason?: (
     opened: StandbyClaudeOpenedQuery<TQuerySession, TProgram, TSelection, TPolicy>,
   ) => string | null;
+  /**
+   * Invoked synchronously inside `claimStandby`'s uninterruptible section right before ownership
+   * returns to the caller, so callers can register teardown before interruptibility resumes.
+   */
+  readonly onClaimed?: (
+    claimed: ClaimedStandbyClaude<TQuerySession, TProgram, TSelection, TPolicy>,
+  ) => void;
 }): Effect.fn.Return<ClaimedStandbyClaude<TQuerySession, TProgram, TSelection, TPolicy> | null> {
   const normalizedCwd = normalizePathKey(input.cwd);
   const recordMiss = (reason: string) =>
@@ -877,16 +892,18 @@ export const claimStandby = Effect.fn("ClaudeDraftPrewarmer.claimStandby")(funct
                 : null;
       if (postBootMismatch !== null || typedOpened === null || mcpId === undefined) {
         slot.status = "disposed";
+        const toClose = typedOpened ?? slot.opened;
         slot.opened = null;
+        const mcpToRevoke = mcpId ?? slot.provisionalMcpSessionId;
         slot.provisionalMcpSessionId = undefined;
-        if (typedOpened !== null) {
-          yield* typedOpened.close.pipe(
+        if (toClose !== null) {
+          yield* toClose.close.pipe(
             Effect.timeoutOption(Duration.millis(STANDBY_DISPOSE_TIMEOUT_MS)),
             Effect.ignore,
           );
         }
-        if (mcpId !== undefined) {
-          yield* McpSessionRegistry.revokeActiveMcpProviderSession(mcpId).pipe(Effect.ignore);
+        if (mcpToRevoke !== undefined) {
+          yield* McpSessionRegistry.revokeActiveMcpProviderSession(mcpToRevoke).pipe(Effect.ignore);
         }
         handedOff = true;
         return yield* recordMiss(postBootMismatch ?? "compatibility_mismatch");
@@ -896,14 +913,18 @@ export const claimStandby = Effect.fn("ClaudeDraftPrewarmer.claimStandby")(funct
         "standby.hit": true,
         "standby.adoptedSessionId": slot.nativeSessionId !== input.nativeSessionId,
       });
-      handedOff = true;
-      return {
+      const claimed: ClaimedStandbyClaude<TQuerySession, TProgram, TSelection, TPolicy> = {
         nativeSessionId: slot.nativeSessionId,
         provisionalThreadId: slot.provisionalThreadId,
         provisionalMcpSessionId: mcpId,
         callbacks: slot.callbacks,
         opened: typedOpened,
       };
+      // Hand off to the caller's cleanup owner while still uninterruptible so an interrupt
+      // delivered at the `uninterruptibleMask` exit boundary cannot leak the CLI or MCP token.
+      input.onClaimed?.(claimed);
+      handedOff = true;
+      return claimed;
     }).pipe(
       Effect.onExit((exit) =>
         Exit.isFailure(exit) && !handedOff ? disposeSlotEffect(slot) : Effect.void,

@@ -60,11 +60,15 @@ const layerProvidedClientConnection = layerSnapshotLoader.pipe(
       pingInterval: "10 seconds",
       isDirectDesktopPrimary: (connection) => {
         if (connection.target._tag !== "PrimaryConnectionTarget") return false;
-        const primary = readPrimaryEnvironmentTarget();
-        return (
-          primary?.source === "desktop-managed" &&
-          primary.target.wsBaseUrl === connection.target.wsBaseUrl
-        );
+        try {
+          const primary = readPrimaryEnvironmentTarget();
+          return (
+            primary?.source === "desktop-managed" &&
+            primary.target.wsBaseUrl === connection.target.wsBaseUrl
+          );
+        } catch {
+          return false;
+        }
       },
     }),
   ),
