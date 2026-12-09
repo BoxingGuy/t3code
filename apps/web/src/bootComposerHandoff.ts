@@ -1,5 +1,5 @@
 const BOOT_PRIMARY_SHELL_STORAGE_KEY = "t3code:boot-shell-v1";
-const ONBOARDING_COMPLETED_HINT_STORAGE_KEY = "t3code:onboarding-completed-v1";
+const BOOT_CLIENT_SETTINGS_STORAGE_KEY = "t3code:boot-client-settings-v1";
 const SNAP_SHOT_SETUP_RESUME_STORAGE_KEY = "t3code:snap-shot-setup-resume:v1";
 const CLIENT_SETTINGS_STORAGE_KEY = "t3code:client-settings:v1";
 const SIDEBAR_OPEN_STORAGE_KEY = "chat_thread_sidebar_open";
@@ -18,6 +18,7 @@ interface BootProjectSummary {
 }
 
 interface BootClientSettingsHints {
+  readonly onboardingCompleted: boolean;
   readonly chatWidth: "comfortable" | "wide" | "full";
   readonly fontSizeInterface: number | null;
   readonly sendShortcut: BootSendShortcut;
@@ -109,6 +110,14 @@ function readLocalStorageItem(key: string): string | null {
   }
 }
 
+function readSessionStorageItem(key: string): string | null {
+  try {
+    return window.sessionStorage?.getItem(key) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function isEligibleBootHash(hash: string): boolean {
   return hash === "" || hash === "#" || hash === "#/";
 }
@@ -158,15 +167,20 @@ function readMostRecentBootProject(): BootProjectSummary | null {
 
 function readBootClientSettingsHints(): BootClientSettingsHints {
   const fallback: BootClientSettingsHints = {
+    onboardingCompleted: false,
     chatWidth: "comfortable",
     fontSizeInterface: null,
     sendShortcut: "enter",
   };
-  const raw = readLocalStorageItem(CLIENT_SETTINGS_STORAGE_KEY);
+  const raw =
+    readSessionStorageItem(BOOT_CLIENT_SETTINGS_STORAGE_KEY) ??
+    readLocalStorageItem(CLIENT_SETTINGS_STORAGE_KEY);
   if (raw === null) return fallback;
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed)) return fallback;
+    const onboardingCompleted =
+      typeof parsed.onboardingCompletedAt === "string" && parsed.onboardingCompletedAt.length > 0;
     const chatWidth =
       parsed.chatWidth === "wide" || parsed.chatWidth === "full" ? parsed.chatWidth : "comfortable";
     const fontSizeInterface =
@@ -180,7 +194,7 @@ function readBootClientSettingsHints(): BootClientSettingsHints {
       parsed.sendShortcut === "mod-enter" || parsed.sendShortcut === "mod-enter-multiline"
         ? parsed.sendShortcut
         : "enter";
-    return { chatWidth, fontSizeInterface, sendShortcut };
+    return { onboardingCompleted, chatWidth, fontSizeInterface, sendShortcut };
   } catch {
     return fallback;
   }
@@ -517,7 +531,8 @@ export function mountBootDraftComposer(options?: {
   if (typeof window.desktopBridge !== "object" || window.desktopBridge === null) return false;
   if (window.desktopBridge.getLocalEnvironmentEnabled?.() === false) return false;
   if (!isEligibleBootHash(window.location.hash)) return false;
-  if (readLocalStorageItem(ONBOARDING_COMPLETED_HINT_STORAGE_KEY) !== "1") return false;
+  const clientHints = readBootClientSettingsHints();
+  if (!clientHints.onboardingCompleted) return false;
 
   const snapShotResume = readLocalStorageItem(SNAP_SHOT_SETUP_RESUME_STORAGE_KEY);
   if (snapShotResume === "enabled" || snapShotResume === "disabled") return false;
@@ -529,7 +544,6 @@ export function mountBootDraftComposer(options?: {
   if (!(bootShell instanceof HTMLElement)) return false;
 
   syncBootWindowControlsOverlayClass();
-  const clientHints = readBootClientSettingsHints();
   if (clientHints.chatWidth === "wide" || clientHints.chatWidth === "full") {
     document.documentElement.dataset.chatWidth = clientHints.chatWidth;
   }

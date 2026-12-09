@@ -42,7 +42,8 @@ import {
 export { readBootPrimaryEnvironmentId, readBootPrimaryEnvironmentLabel };
 
 const BOOT_PRIMARY_SHELL_STORAGE_KEY = "t3code:boot-shell-v1";
-const ONBOARDING_COMPLETED_HINT_STORAGE_KEY = "t3code:onboarding-completed-v1";
+const BOOT_CLIENT_SETTINGS_STORAGE_KEY = "t3code:boot-client-settings-v1";
+const CLIENT_SETTINGS_STORAGE_KEY = "t3code:client-settings:v1";
 const EMPTY_SHELL_STATE_RESULT = AsyncResult.success(EMPTY_SHELL_STATE);
 const EMPTY_BOOT_PROJECTS: ReadonlyArray<EnvironmentProject> = Object.freeze([]);
 const BootPrimaryShellSchema = Schema.Struct({
@@ -116,7 +117,19 @@ function isInitialBootDraftOrHomeLocation(): boolean {
 function readOnboardingCompletedHintSync(): boolean {
   if (typeof window === "undefined") return false;
   try {
-    return window.localStorage?.getItem(ONBOARDING_COMPLETED_HINT_STORAGE_KEY) === "1";
+    const raw =
+      window.sessionStorage?.getItem(BOOT_CLIENT_SETTINGS_STORAGE_KEY) ??
+      window.localStorage?.getItem(CLIENT_SETTINGS_STORAGE_KEY) ??
+      null;
+    if (raw === null) return false;
+    const parsed: unknown = JSON.parse(raw);
+    return (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      "onboardingCompletedAt" in parsed &&
+      typeof parsed.onboardingCompletedAt === "string" &&
+      parsed.onboardingCompletedAt.length > 0
+    );
   } catch {
     return false;
   }
