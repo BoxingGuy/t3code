@@ -305,8 +305,6 @@ function peekFullTimelineRowsCache(
 ): { readonly input: MessagesTimelineRowsInput; readonly rows: MessagesTimelineRow[] } | null {
   const cached = fullTimelineRowsCache.get(key);
   if (cached !== undefined && sameRowsInput(cached.input, input)) {
-    fullTimelineRowsCache.delete(key);
-    fullTimelineRowsCache.set(key, cached);
     return cached;
   }
   return null;
@@ -1220,9 +1218,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
     bypassIncrementalRows ? INITIAL_TAIL_NOOP_CACHE_KEY : fullRowsIdentity,
     bypassIncrementalRows ? INITIAL_TAIL_NOOP_ROWS_INPUT : fullRowsInput,
   );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- caches the full derived timeline rows in the module LRU cache only after commit
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- updates or promotes the full derived timeline rows in the module LRU cache only after commit
   useLayoutEffect(() => {
-    if (!useInitialTailWindow && cachedFullRows === null) {
+    if (cachedFullRows !== null) {
+      rememberFullTimelineRowsCache(fullRowsCacheKey, cachedFullRows.input, cachedFullRows.rows);
+    } else if (!useInitialTailWindow) {
       rememberFullTimelineRowsCache(fullRowsCacheKey, fullRowsInput, fullRawRows);
     }
   }, [cachedFullRows, fullRawRows, fullRowsCacheKey, fullRowsInput, useInitialTailWindow]);

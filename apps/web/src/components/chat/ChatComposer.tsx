@@ -1616,7 +1616,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       promptSyncGenerationRef.current += 1;
       const generation = promptSyncGenerationRef.current;
       const liveTarget = resolveLiveComposerDraftTarget(pending.target);
-      if (liveTarget === null) return;
+      if (liveTarget === null) {
+        if (options?.flushPersist) {
+          flushComposerDraftPersistence();
+        }
+        return;
+      }
       lastFlushedPromptRef.current = { targetKey: pending.targetKey, prompt: pending.prompt };
       const commit = () => {
         if (promptSyncGenerationRef.current !== generation) return;
