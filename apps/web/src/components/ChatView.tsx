@@ -146,13 +146,11 @@ import { resolveThreadReferenceCopyTarget } from "@t3tools/client-runtime/thread
 import { resolveTerminalSessionLabel } from "@t3tools/shared/terminalLabelsCopy";
 import { useAtomValue } from "@effect/atom-react";
 import {
-  type ComponentProps,
   type CSSProperties,
   memo,
   type MouseEvent as ReactMouseEvent,
   type SetStateAction,
   use,
-  useDeferredValue,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -542,13 +540,6 @@ const userQueuedThreadRunsMemo = new WeakMap<
   ReturnType<typeof getUserQueuedThreadRuns>
 >();
 const latestTaskListMemo = new WeakMap<ThreadStructure, ReturnType<typeof findLatestTaskList>>();
-const latestProviderTurnTokenUsageMemo = new WeakMap<
-  ThreadStructure,
-  {
-    readonly providerThread: ThreadStructure["providerThreads"][number] | undefined;
-    readonly value: ReturnType<typeof latestProviderTurnTokenUsage>;
-  }
->();
 
 function memoizedHasHeldQueuedRuns(runs: ThreadStructure["runs"] | undefined): boolean {
   if (runs === undefined || runs.length === 0) return false;
@@ -676,20 +667,6 @@ function memoizedFindLatestTaskList(projection: ThreadStructure | null) {
   return value;
 }
 
-function memoizedLatestProviderTurnTokenUsage(
-  projection: ThreadStructure | null,
-  providerThread: ThreadStructure["providerThreads"][number] | undefined,
-) {
-  if (projection === null) return null;
-  const cached = latestProviderTurnTokenUsageMemo.get(projection);
-  if (cached !== undefined && cached.providerThread === providerThread) {
-    return cached.value;
-  }
-  const value = latestProviderTurnTokenUsage(projection.providerTurns, projection, providerThread);
-  latestProviderTurnTokenUsageMemo.set(projection, { providerThread, value });
-  return value;
-}
-
 function useConditionalNowMinute(enabled: boolean): string {
   const [fallbackMinute] = useState(() => minuteTick.getSnapshot());
   const readFallback = () => fallbackMinute;
@@ -792,21 +769,6 @@ function createPromptHistoryReader(input: {
     };
   };
 }
-
-/**
- * Defers ThreadDetailsPanel updates across thread/draft switches so urgent flushSync
- * navigations (Ctrl+N, Ctrl+1/2) skip ThreadDetailsCard DOM layout measurements, while
- * keeping same-thread interactions and initial mounts synchronous.
- */
-const DeferredThreadDetailsPanel = memo(function DeferredThreadDetailsPanel(
-  props: ComponentProps<typeof ThreadDetailsPanel>,
-) {
-  const switchKey = `${props.environmentId}:${props.threadId}:${props.draftId ?? ""}`;
-  const deferredSwitchKey = useDeferredValue(switchKey);
-  const deferredProps = useDeferredValue(props);
-  const activeProps = deferredSwitchKey !== switchKey ? deferredProps : props;
-  return <ThreadDetailsPanel {...activeProps} />;
-});
 
 /** Subscribes to the scroll-to-end pill outside ChatView so scrolling never re-renders the whole view. */
 const TimelineScrollToEndButton = memo(function TimelineScrollToEndButton({
@@ -4933,7 +4895,7 @@ const ChatView = memo(function ChatView(props: ChatViewProps) {
                   onConfirm={handleSwitchCheckoutToThreadStable}
                 />
 
-                <DeferredThreadDetailsPanel
+                <ThreadDetailsPanel
                   anchor={threadPanelPopoverAnchorRef}
                   handle={threadPanelPopoverHandle}
                   forceNewWorktree={multipleModelSelections !== null}

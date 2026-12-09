@@ -1079,37 +1079,6 @@ export function recallCheckoutIsRepo(
   return inSessionCheckoutIsRepo.get(key) ?? readCheckoutHints().get(key)?.isRepo;
 }
 
-export function rememberCheckoutBranch(
-  environmentId: EnvironmentId,
-  cwd: string,
-  refName: string | null,
-): void {
-  const key = checkoutHintKey(environmentId, cwd);
-  const existing = readCheckoutHints().get(key);
-  const isRepo = refName !== null || (existing?.isRepo ?? true);
-  if (refName !== null) {
-    inSessionCheckoutIsRepo.delete(key);
-    inSessionCheckoutIsRepo.set(key, true);
-    while (inSessionCheckoutIsRepo.size > MAX_VCS_CHECKOUT_HINTS) {
-      const oldestKey = inSessionCheckoutIsRepo.keys().next().value;
-      if (oldestKey === undefined) break;
-      inSessionCheckoutIsRepo.delete(oldestKey);
-    }
-  }
-  writeCheckoutHint(key, { isRepo, refName });
-}
-
-export function recallCheckoutBranch(
-  environmentId: EnvironmentId,
-  cwd: string | null,
-): string | undefined {
-  if (cwd === null) {
-    return undefined;
-  }
-  const hint = readCheckoutHints().get(checkoutHintKey(environmentId, cwd));
-  return hint?.isRepo && hint.refName !== null ? hint.refName : undefined;
-}
-
 // Imported history lacks a session until its first prompt; resolve its instance before locking the driver.
 export function deriveLockedProvider(input: {
   thread: Thread | null | undefined;

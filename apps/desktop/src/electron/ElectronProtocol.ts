@@ -328,8 +328,7 @@ async function serveDesktopAssetFast(input: {
       !local && input.consumePreloadedAsset !== null
         ? input.consumePreloadedAsset(assetPath)
         : null;
-    contents =
-      preloadedAsset !== null ? await preloadedAsset : await readValidated(assetPath);
+    contents = preloadedAsset !== null ? await preloadedAsset : await readValidated(assetPath);
   }
   if (contents === null) {
     if (assetPath !== root && !mayFallbackToIndex) {
@@ -337,9 +336,7 @@ async function serveDesktopAssetFast(input: {
     }
     filePath = indexPath;
     const preloaded =
-      !local && input.consumePreloadedIndexHtml !== null
-        ? input.consumePreloadedIndexHtml()
-        : null;
+      !local && input.consumePreloadedIndexHtml !== null ? input.consumePreloadedIndexHtml() : null;
     contents = preloaded !== null ? await preloaded : await readValidated(indexPath);
   }
   if (contents === null) return new Response(null, { status: 404, headers: cspHeaders });
@@ -460,7 +457,10 @@ export const make = Effect.gen(function* () {
                       request,
                       root: NodePath.resolve(source.assetDirectory),
                       rootWithSep: NodePath.resolve(source.assetDirectory) + NodePath.sep,
-                      indexPath: NodePath.join(NodePath.resolve(source.assetDirectory), "index.html"),
+                      indexPath: NodePath.join(
+                        NodePath.resolve(source.assetDirectory),
+                        "index.html",
+                      ),
                       local: !!custom,
                       contentSecurityPolicy,
                       cspHeaders,

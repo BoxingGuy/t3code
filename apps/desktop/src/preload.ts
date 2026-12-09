@@ -112,6 +112,12 @@ if (isInitialWindowBoot) {
       );
     }
   } catch {}
+} else {
+  // On Cmd+R reload or popout window open, drop any cached boot client settings so
+  // the renderer reads live persisted settings via IPC instead of a stale snapshot.
+  try {
+    window.sessionStorage.removeItem("t3code:boot-client-settings-v1");
+  } catch {}
 }
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Electron exposes the client platform in its sandboxed preload process.

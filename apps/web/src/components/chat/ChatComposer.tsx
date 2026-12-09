@@ -1579,6 +1579,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         pendingPromptSyncTimerRef.current = null;
       }
       pendingPromptSyncRef.current = null;
+      lastFlushedPromptRef.current = null;
       const editorPrompt = composerEditorRef.current?.readSnapshot().value;
       const expectedPrompt = options?.expectedPrompt ?? lastSyncedStorePromptRef.current.prompt;
       const editorDiverged = editorPrompt !== undefined && editorPrompt !== expectedPrompt;
@@ -1906,7 +1907,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       lastFlushed !== null &&
       lastFlushed.targetKey === composerDraftTargetKey &&
       lastFlushed.prompt === prompt;
-    if (wasOurFlush) {
+    if (wasOurFlush || storePromptChanged) {
       lastFlushedPromptRef.current = null;
     }
     if (isLiteralPendingAnswer) return;
@@ -2140,10 +2141,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       readPromptUltrathink(nextPrompt) === promptUltrathink &&
       getComposerPromptInjectionState(nextPrompt) === promptInjectionState;
     if (canDeferPlainTypingBase) {
+      const storePrompt = getComposerDraft(composerDraftTarget)?.prompt ?? "";
       const syncedPrompt =
         lastFlushedPromptRef.current?.targetKey === composerDraftTargetKey
           ? lastFlushedPromptRef.current.prompt
-          : prompt;
+          : storePrompt;
       const emptyBoundaryFlipped =
         (syncedPrompt.length === 0) !== (nextPrompt.length === 0) ||
         (syncedPrompt.trim().length === 0) !== (nextPrompt.trim().length === 0);

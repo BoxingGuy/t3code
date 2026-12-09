@@ -503,11 +503,11 @@ describe("DesktopWindow", () => {
           fake.windowListeners.get("ready-to-show")?.();
           yield* Effect.promise(() => Promise.resolve());
           assert.equal(reveal.mock.calls.length, 0);
-          yield* windows.revealFromRenderer(fake.window.webContents.id);
+          yield* windows.revealFromRenderer?.(fake.window.webContents.id) ?? Effect.void;
           yield* Effect.promise(() => painted.promise);
           assert.equal(reveal.mock.calls.length, 1);
           assert.equal(fake.setWindowButtonPosition.mock.calls.length, 1);
-          assert.deepEqual(fake.setBackgroundThrottling.mock.calls, [[true]]);
+          assert.deepEqual(fake.setBackgroundThrottling.mock.calls, [[false], [true]]);
           yield* windows.handleBackendReady(new URL("http://127.0.0.1:3773"));
           assert.equal(yield* Ref.get(createCount), 1);
           assert.equal(reveal.mock.calls.length, 1);
@@ -995,7 +995,7 @@ describe("DesktopWindow", () => {
         yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
         fakeWindow.windowListeners.get("ready-to-show")?.();
         yield* Effect.promise(() => Promise.resolve());
-        yield* desktopWindow.revealFromRenderer(fakeWindow.window.webContents.id);
+        yield* desktopWindow.revealFromRenderer?.(fakeWindow.window.webContents.id) ?? Effect.void;
         yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
         operations.length = 0;
         foreground = "Discord";

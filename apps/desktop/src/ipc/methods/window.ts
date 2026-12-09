@@ -600,7 +600,9 @@ export const revealWindow = DesktopIpc.makeIpcMethod({
       return;
     }
     const desktopWindow = yield* DesktopWindow.DesktopWindow;
-    yield* desktopWindow.revealFromRenderer(event.sender.id);
+    if (desktopWindow.revealFromRenderer !== undefined) {
+      yield* desktopWindow.revealFromRenderer(event.sender.id);
+    }
   }),
 });
 

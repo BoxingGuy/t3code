@@ -2,6 +2,7 @@ import {
   type CodexSettings,
   ProviderDriverKind,
   type ProviderSetupError,
+  type ServerProvider,
   TextGenerationError,
 } from "@t3tools/contracts";
 import type { ProviderAdapterDriverCreateInput } from "@t3tools/provider-core/server/adapterDriver";
@@ -19,11 +20,10 @@ import type {
   CodexAdapterV2Options,
   createCodexAdapterV2 as CreateCodexAdapterV2,
 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
-import type {
-  CodexTextGenerationSnapshot,
-  makeCodexTextGeneration as MakeCodexTextGeneration,
-} from "../../textGeneration/CodexTextGeneration.ts";
+import type { makeCodexTextGeneration as MakeCodexTextGeneration } from "../../textGeneration/CodexTextGeneration.ts";
 import type { CodexEffectiveRuntime } from "../CodexManagedRuntime.ts";
+
+type CodexTextGenerationSnapshot = Pick<ServerProvider, "models" | "version" | "installedVersion">;
 
 const CODEX_PROVIDER = ProviderDriverKind.make("codex");
 

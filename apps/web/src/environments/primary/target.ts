@@ -79,8 +79,6 @@ export class PrimaryEnvironmentStartingError extends Schema.TaggedError<PrimaryE
   }
 }
 
-export const isPrimaryEnvironmentStartingError = Schema.is(PrimaryEnvironmentStartingError);
-
 export interface PrimaryEnvironmentTarget {
   readonly source: PrimaryEnvironmentTargetSource;
   readonly target: {
