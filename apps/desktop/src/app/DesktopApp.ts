@@ -332,8 +332,9 @@ const prepareDesktopRendererSurface = Effect.fn("desktop.prepareRendererSurface"
         );
         if (state.customFrontendActive !== undefined) {
           const activeRef = state.customFrontendActive;
+          const runSync = Effect.runSyncWith(yield* Effect.context<never>());
           yield* frontend.onChange(() => {
-            Effect.runSync(Ref.set(activeRef, frontend.current() !== undefined));
+            runSync(Ref.set(activeRef, frontend.current() !== undefined));
           });
         }
       }),
