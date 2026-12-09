@@ -248,19 +248,11 @@ const withinByteLimit = (kept: ReadonlyArray<KeptToolResult>): ReadonlyArray<Kep
   return rest;
 };
 
-const MAX_TRACKED_TOOL_RESULT_EPOCHS = 2048;
-
 const clearThreadToolResults = (state: ToolResultState, threadId: ThreadId): ToolResultState => {
   const entries = new Map(state.entries);
   entries.delete(threadId);
   const epochs = new Map(state.epochs);
-  const nextEpoch = (epochs.get(threadId) ?? 0) + 1;
-  epochs.delete(threadId);
-  epochs.set(threadId, nextEpoch);
-  if (epochs.size > MAX_TRACKED_TOOL_RESULT_EPOCHS) {
-    const oldest = epochs.keys().next().value;
-    if (oldest !== undefined) epochs.delete(oldest);
-  }
+  epochs.set(threadId, (state.epochs.get(threadId) ?? 0) + 1);
   return { entries, epochs };
 };
 

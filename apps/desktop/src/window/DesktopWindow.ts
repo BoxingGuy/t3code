@@ -33,6 +33,7 @@ import {
   readBootPrimaryShellSeedJsonAsync,
 } from "../app/DesktopBootPrimaryShellSeed.ts";
 import * as DesktopClerk from "../app/DesktopClerk.ts";
+import * as DesktopCustomFrontend from "../app/DesktopCustomFrontend.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopLegacyLocalStorage from "../app/DesktopLegacyLocalStorage.ts";
 import * as DesktopPrimaryPaste from "../app/DesktopPrimaryPaste.ts";
@@ -68,13 +69,11 @@ import { makeQuitShortcutHandler } from "./QuitHold.ts";
 import { copyContextMenuImage } from "./ContextMenuImage.ts";
 import { installMainWindowRemoteRequestHeaderPolicy } from "./RemoteRequestHeaders.ts";
 import { resolveSpellCheckerLanguages } from "./SpellCheckerLanguages.ts";
+import { holdBackgroundThrottlingOff } from "./backgroundThrottling.ts";
 
 const WINDOWS_TITLEBAR_HEIGHT = 40;
-const PRELOAD_BOOT_ARGUMENT_PREFIX = "--t3code-preload-boot=";
 const MAX_PRELOAD_CLIENT_SETTINGS_BYTES = 4_096;
-const encodePreloadBootPayload = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const encodeClientSettingsJson = Schema.encodeEffect(Schema.fromJsonString(ClientSettingsSchema));
-const SPELL_CHECKER_SETUP_DELAY = Duration.seconds(6);
 let preloadBootSequence = 0;
 
 function toWebSocketBaseUrl(httpBaseUrl: URL): string {
@@ -169,6 +168,7 @@ export class DesktopWindow extends Context.Service<
     readonly ensureMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
     readonly revealOrCreateMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
     readonly revealFromRenderer: (webContentsId: number) => Effect.Effect<void>;
+    readonly takePreloadBoot?: Effect.Effect<unknown>;
     readonly activate: Effect.Effect<void, DesktopWindowError>;
     readonly createMainIfBackendReady: Effect.Effect<void, DesktopWindowError>;
     readonly showConnectingSplash: Effect.Effect<void>;
@@ -185,6 +185,9 @@ export class DesktopWindow extends Context.Service<
     ) => Effect.Effect<void, DesktopWindowError>;
     // Electron zoom roles target focused guests; zoomMain must always target the app.
     readonly zoomMain: (direction: MainWindowZoomDirection) => Effect.Effect<void>;
+    /** Lets the app's next `window.open("about:blank", name)` become a thread pop-out window. */
+    readonly allowThreadPopout: (name: string) => Effect.Effect<void>;
+    readonly revealThreadPopout: (name: string) => Effect.Effect<void>;
     readonly runMainContentsCommand: (command: MainWindowContentsCommand) => Effect.Effect<void>;
     readonly syncAppearance: Effect.Effect<void>;
     readonly notifyLocalEnvironmentTopologyChanged?: Effect.Effect<void>;
@@ -543,6 +546,7 @@ export const make = Effect.gen(function* () {
   const legacyLocalStorage = yield* Effect.serviceOption(
     DesktopLegacyLocalStorage.DesktopLegacyLocalStorage,
   );
+  const customFrontend = yield* Effect.serviceOption(DesktopCustomFrontend.DesktopCustomFrontend);
   const serverExposure = yield* Effect.serviceOption(DesktopServerExposure.DesktopServerExposure);
   const hostEnvironment = yield* Effect.serviceOption(HostProcess.Environment);
   const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
@@ -558,6 +562,7 @@ export const make = Effect.gen(function* () {
   const runPromise = Effect.runPromiseWith(context);
   const mainWindowMutex = yield* Semaphore.make(1);
   const pendingMainReveals = new WeakMap<Electron.BrowserWindow, Effect.Effect<void>>();
+  let pendingPreloadBoot: unknown = null;
   const revealMain = Effect.fn("desktop.window.revealMain")((window: Electron.BrowserWindow) =>
     Effect.suspend(() =>
       pendingMainReveals.has(window) ? Effect.void : electronWindow.reveal(window),
@@ -565,6 +570,10 @@ export const make = Effect.gen(function* () {
   );
   let flushMainWindowBounds: Effect.Effect<void> = Effect.void;
   let remoteRequestHeaderOwner: Electron.BrowserWindow | null = null;
+  // A thread pop-out is an empty window the main renderer draws into, so it shares that page's
+  // process and state. One IPC call from the app's top frame buys one window with that name.
+  const allowedThreadPopoutNames = new Set<string>();
+  const threadPopouts = new Map<string, Electron.BrowserWindow>();
 
   const dismissConnectingSplash = Effect.gen(function* () {
     const splash = yield* Ref.getAndSet(splashWindowRef, Option.none());
@@ -594,6 +603,9 @@ export const make = Effect.gen(function* () {
       direction === "reset" ? 0 : webContents.getZoomLevel() + (direction === "in" ? 0.5 : -0.5),
     );
     if (environment.platform === "darwin") syncMacosWindowButtons(window);
+    for (const popout of threadPopouts.values()) {
+      popout.webContents.setZoomLevel(webContents.getZoomLevel());
+    }
     // App zoom propagates to guests; restore each preview's own zoom.
     yield* previewManager.reapplyZoom();
   });
@@ -747,9 +759,7 @@ export const make = Effect.gen(function* () {
         ? { bootPrimaryShellSeedJson: bootPrimaryShellSeedJsonOption.value }
         : {}),
     };
-    const encodedPreloadBootPayload = yield* encodePreloadBootPayload(preloadBootPayload).pipe(
-      Effect.orElseSucceed(() => "{}"),
-    );
+    pendingPreloadBoot = preloadBootPayload;
     const window = yield* electronWindow.create({
       ...constructorBounds,
       minWidth: DesktopAppSettings.MIN_MAIN_WINDOW_SIZE.width,
@@ -763,9 +773,7 @@ export const make = Effect.gen(function* () {
       ...getWindowTitleBarOptions(shouldUseDarkColors, environment.platform),
       webPreferences: {
         preload: environment.preloadPath,
-        // Deliver immutable startup metadata via process.argv so preload avoids boot sendSync IPCs.
-        additionalArguments: [`${PRELOAD_BOOT_ARGUMENT_PREFIX}${encodedPreloadBootPayload}`],
-        // Hidden-renderer throttling stalls first paint; re-enable it after the first reveal.
+        // Hidden-renderer throttling stalls first paint; released after first reveal via holdBackgroundThrottlingOff.
         backgroundThrottling: false,
         contextIsolation: true,
         nodeIntegration: false,
@@ -777,14 +785,18 @@ export const make = Effect.gen(function* () {
       },
     });
     if (yield* Ref.get(desktopState.quitting)) {
+      pendingPreloadBoot = null;
       yield* electronWindow.destroyAll;
       return Option.none();
     }
+    holdBackgroundThrottlingOff(window.webContents, "initial-reveal", true);
 
+    const isCustomFrontendActive =
+      Option.isSome(customFrontend) && customFrontend.value.current() !== undefined;
     let revealState: MainWindowRevealState = {
       _tag: "Pending",
       windowPainted: false,
-      rendererUiReady: false,
+      rendererUiReady: isCustomFrontendActive,
       fallbackArmed: false,
     };
     let revealFallbackFiber: Fiber.Fiber<void, never> | undefined;
@@ -802,7 +814,7 @@ export const make = Effect.gen(function* () {
       if (window.isDestroyed() || (yield* Ref.get(desktopState.quitting))) {
         return;
       }
-      window.webContents.setBackgroundThrottling(true);
+      holdBackgroundThrottlingOff(window.webContents, "initial-reveal", false);
       if (environment.platform === "darwin") {
         syncMacosWindowButtons(window);
       }
@@ -945,7 +957,12 @@ export const make = Effect.gen(function* () {
         );
       },
     );
+    // A pop-out is empty once the page that draws it reloads, crashes or closes.
+    const closeThreadPopouts = () => {
+      for (const popout of threadPopouts.values()) popout.destroy();
+    };
     window.webContents.on("render-process-gone", (_event, details) => {
+      closeThreadPopouts();
       void runPromise(dispatchRevealEvent({ _tag: "RenderProcessGone" }));
       const recoverable =
         details.reason === "crashed" ||
@@ -1029,17 +1046,44 @@ export const make = Effect.gen(function* () {
 
     // Popups from every frame in this window arrive here without a caller, so only web links
     // pass. The app opens editors and other applications over IPC.
-    window.webContents.setWindowOpenHandler(({ url }) => {
+    const openWebLink = ({ url }: { readonly url: string }) => {
       if (Option.isSome(ElectronShell.parseWebExternalUrl(url))) {
         void runPromise(electronShell.openExternal(url));
       }
-      return { action: "deny" };
+      return { action: "deny" } as const;
+    };
+    window.webContents.setWindowOpenHandler((details) => {
+      if (details.url !== "about:blank" || !allowedThreadPopoutNames.delete(details.frameName)) {
+        return openWebLink(details);
+      }
+      return {
+        action: "allow",
+        overrideBrowserWindowOptions: {
+          width: 820,
+          height: 740,
+          minWidth: DesktopAppSettings.MIN_MAIN_WINDOW_SIZE.width,
+          minHeight: DesktopAppSettings.MIN_MAIN_WINDOW_SIZE.height,
+          autoHideMenuBar: true,
+          backgroundColor: window.getBackgroundColor(),
+          ...iconOption,
+        },
+      };
     });
     // Chromium asks this before handing a navigation to an OS protocol handler, and grants it
     // when nothing answers. External links are opened through ElectronShell only.
     window.webContents.session.setPermissionRequestHandler((_contents, permission, callback) =>
       callback(permission !== "openExternal"),
     );
+    // macOS's native checker follows the system languages; elsewhere Chromium keeps en-US.
+    if (environment.platform !== "darwin") {
+      const session = window.webContents.session;
+      const spellCheckerLanguages = resolveSpellCheckerLanguages(
+        session.getSpellCheckerLanguages(),
+        preferredSystemLanguages ?? (yield* electronApp.preferredSystemLanguages),
+        session.availableSpellCheckerLanguages,
+      );
+      if (spellCheckerLanguages) session.setSpellCheckerLanguages(spellCheckerLanguages);
+    }
     window.webContents.on("will-navigate", (event, url) => {
       if (
         isSameOriginRendererNavigation({
@@ -1384,6 +1428,31 @@ export const make = Effect.gen(function* () {
         void runPromise(electronApp.quit);
       },
     });
+    window.webContents.on("did-create-window", (popout, { frameName }) => {
+      threadPopouts.set(frameName, popout);
+      // The app runs in this window's page. A covered or minimized page stops its frames,
+      // timers and resize observers, which would freeze every pop-out it draws.
+      holdBackgroundThrottlingOff(window.webContents, "thread-popouts", true);
+      popout.webContents.setZoomLevel(window.webContents.getZoomLevel());
+      popout.webContents.setWindowOpenHandler(openWebLink);
+      // A focused pop-out must not let the quit shortcut skip its confirmation.
+      popout.webContents.on("before-input-event", quitShortcutHandler);
+      // The document must stay the empty one the app draws into.
+      popout.webContents.on("will-navigate", (event, url) => {
+        event.preventDefault();
+        if (Option.isSome(ElectronShell.parseSafeExternalUrl(url))) {
+          void runPromise(electronShell.openExternal(url));
+        }
+      });
+      popout.once("closed", () => {
+        threadPopouts.delete(frameName);
+        if (threadPopouts.size === 0 && !window.isDestroyed()) {
+          holdBackgroundThrottlingOff(window.webContents, "thread-popouts", false);
+        }
+      });
+    });
+    // A committed load replaces the page. A link that `will-navigate` cancels does not.
+    window.webContents.on("did-navigate", closeThreadPopouts);
     window.webContents.on("before-input-event", (event, input) => {
       quitShortcutHandler(event, input);
       if (window.isDestroyed()) return;
@@ -1460,44 +1529,13 @@ export const make = Effect.gen(function* () {
       });
     }
 
-    // macOS's native checker follows the system languages; elsewhere wait until window focus
-    // plus an idle delay so Hunspell dictionary loading never competes with boot or idle RAM.
-    if (environment.platform !== "darwin") {
-      let spellCheckerScheduled = false;
-      const scheduleSpellCheckerSetup = () => {
-        if (spellCheckerScheduled || window.isDestroyed()) return;
-        spellCheckerScheduled = true;
-        runFork(
-          Effect.sleep(SPELL_CHECKER_SETUP_DELAY).pipe(
-            Effect.andThen(
-              Effect.gen(function* () {
-                if (window.isDestroyed() || (yield* Ref.get(desktopState.quitting))) return;
-                const session = window.webContents.session;
-                const languages =
-                  preferredSystemLanguages ?? (yield* electronApp.preferredSystemLanguages);
-                const spellCheckerLanguages = resolveSpellCheckerLanguages(
-                  session.getSpellCheckerLanguages(),
-                  languages,
-                  session.availableSpellCheckerLanguages,
-                );
-                if (spellCheckerLanguages) session.setSpellCheckerLanguages(spellCheckerLanguages);
-              }),
-            ),
-            Effect.ignoreCause,
-          ),
-        );
-      };
-      if (typeof window.isFocused === "function" && window.isFocused()) {
-        scheduleSpellCheckerSetup();
-      } else {
-        window.once("focus", scheduleSpellCheckerSetup);
-      }
-    }
     if (environment.isDevelopment) {
       window.webContents.openDevTools({ mode: "detach" });
     }
 
     window.on("closed", () => {
+      pendingPreloadBoot = null;
+      closeThreadPopouts();
       void runPromise(dispatchRevealEvent({ _tag: "WindowClosed" }));
       if (!backendHasStarted) mainClosedDuringStartup = true;
       clearDevelopmentLoadRetry();
@@ -1688,6 +1726,11 @@ export const make = Effect.gen(function* () {
         yield* pending;
       }
     }),
+    takePreloadBoot: Effect.sync(() => {
+      const payload = pendingPreloadBoot;
+      pendingPreloadBoot = null;
+      return payload;
+    }),
     prepareCaptureReveal: Effect.gen(function* () {
       const existingWindow = yield* currentMainWindow;
       if (Option.isSome(existingWindow) && !pendingMainReveals.has(existingWindow.value)) {
@@ -1749,6 +1792,15 @@ export const make = Effect.gen(function* () {
         return;
       }
       yield* zoomWindow(window.value, direction);
+    }),
+    allowThreadPopout: Effect.fn("desktop.window.allowThreadPopout")(function* (name) {
+      yield* Effect.sync(() => {
+        allowedThreadPopoutNames.add(name);
+      });
+    }),
+    revealThreadPopout: Effect.fn("desktop.window.revealThreadPopout")(function* (name) {
+      const popout = threadPopouts.get(name);
+      if (popout && !popout.isDestroyed()) yield* electronWindow.reveal(popout);
     }),
     runMainContentsCommand: Effect.fn("desktop.window.runMainContentsCommand")(function* (command) {
       yield* Effect.annotateCurrentSpan({ command });

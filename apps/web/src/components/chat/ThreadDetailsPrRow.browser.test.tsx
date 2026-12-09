@@ -166,18 +166,12 @@ const repositoryProject = {
   },
 } satisfies EnvironmentProject;
 
-const clickButton = async (scope: ParentNode, label: string) => {
-  const button = await vi.waitFor(() => {
-    const match = [...scope.querySelectorAll("button")].find(
-      (candidate) => candidate.textContent?.trim() === label,
-    );
-    expect(match).toBeDefined();
-    return match!;
-  });
+const clickButton = async (scope: ParentNode, label: string) =>
   await act(async () => {
-    button.click();
+    [...scope.querySelectorAll("button")]
+      .find((button) => button.textContent?.trim() === label)!
+      .click();
   });
-};
 
 it("merges with the last selected merge method", async () => {
   await using screen = await setup();

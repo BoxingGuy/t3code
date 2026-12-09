@@ -9,8 +9,6 @@ export function getRouter(history: RouterHistory) {
     history: observeNavigationBlockers(history),
     context: {},
     defaultPreload: "intent",
-    defaultGcTime: 60_000,
-    defaultPreloadGcTime: 60_000,
   });
 }
 

@@ -8,7 +8,7 @@ import * as Scope from "effect/Scope";
 
 import * as Electron from "electron";
 
-import type { LinuxColorScheme } from "./LinuxColorScheme.ts";
+import { watchLinuxColorScheme, type LinuxColorScheme } from "./LinuxColorScheme.ts";
 
 export class ElectronThemeSetSourceError extends Schema.TaggedError<ElectronThemeSetSourceError>()(
   "ElectronThemeSetSourceError",
@@ -35,10 +35,8 @@ type WatchSystemColorScheme = (onChange: (scheme: LinuxColorScheme) => void) => 
   readonly stop: () => void;
 };
 
-const makeTheme = Effect.fn("ElectronTheme.make")(function* (
-  attachSystemColorScheme:
-    | ((onChange: (scheme: LinuxColorScheme) => void) => Effect.Effect<void, never, Scope.Scope>)
-    | undefined,
+export const makeWith = Effect.fn("ElectronTheme.make")(function* (
+  watchSystemColorScheme: WatchSystemColorScheme | undefined,
 ) {
   let source: DesktopTheme = Electron.nativeTheme.themeSource;
   let systemScheme: LinuxColorScheme = null;
@@ -48,11 +46,20 @@ const makeTheme = Effect.fn("ElectronTheme.make")(function* (
     Electron.nativeTheme.themeSource = source === "system" ? (systemScheme ?? source) : source;
   };
 
-  if (attachSystemColorScheme) {
-    yield* attachSystemColorScheme((scheme) => {
-      systemScheme = scheme;
-      apply();
-    });
+  if (watchSystemColorScheme) {
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        try {
+          return watchSystemColorScheme((scheme) => {
+            systemScheme = scheme;
+            apply();
+          });
+        } catch {
+          return undefined;
+        }
+      }),
+      (watcher) => Effect.sync(() => watcher?.stop()),
+    );
   }
 
   return ElectronTheme.of({
@@ -82,51 +89,10 @@ const makeTheme = Effect.fn("ElectronTheme.make")(function* (
   });
 });
 
-export const makeWith = (watchSystemColorScheme: WatchSystemColorScheme | undefined) =>
-  makeTheme(
-    watchSystemColorScheme
-      ? (onChange: (scheme: LinuxColorScheme) => void) =>
-          Effect.acquireRelease(
-            Effect.sync(() => {
-              try {
-                return watchSystemColorScheme(onChange);
-              } catch {
-                return undefined;
-              }
-            }),
-            (watcher) => Effect.sync(() => watcher?.stop()),
-          ).pipe(Effect.asVoid)
-      : undefined,
-  );
-
-// Attach the D-Bus portal watcher in a background fiber so dynamic import stays off
-// synchronous startup without flipping Linux color scheme seconds after boot.
-const attachLinuxColorScheme = Effect.fnUntraced(function* (
-  onChange: (scheme: LinuxColorScheme) => void,
-) {
-  const scope = yield* Scope.Scope;
-  yield* Effect.promise(() => import("./LinuxColorScheme.ts").catch(() => undefined)).pipe(
-    Effect.flatMap((module) => {
-      if (module === undefined) return Effect.void;
-      return Effect.acquireRelease(
-        Effect.sync(() => {
-          try {
-            return module.watchLinuxColorScheme(onChange);
-          } catch {
-            return undefined;
-          }
-        }),
-        (watcher) => Effect.sync(() => watcher?.stop()),
-      ).pipe(Scope.provide(scope), Effect.asVoid);
-    }),
-    Effect.forkScoped,
-  );
-});
-
 /** @public */
 export const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
-  return yield* makeTheme(platform === "linux" ? attachLinuxColorScheme : undefined);
+  return yield* makeWith(platform === "linux" ? watchLinuxColorScheme : undefined);
 });
 
 export const layer = Layer.effect(ElectronTheme, make);

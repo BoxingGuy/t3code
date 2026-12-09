@@ -339,8 +339,9 @@ export function SharedTooltipProvider({ children }: { children: ReactNode }) {
         if (safePolygon.current?.anchor === anchor) stopSafePolygon();
         else if (safePolygon.current?.pending === anchor) safePolygon.current.pending = null;
         if (pending.current?.anchor === anchor) clearTimer();
-        if (current.current?.anchor === anchor) {
-          commit(null);
+        if (current.current?.anchor === anchor && current.current.open) {
+          current.current.positionAnchor?.freeze();
+          commit({ ...current.current, open: false });
         }
       },
       holdOpen() {
@@ -431,10 +432,7 @@ export function useSharedTooltip(
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a removed trigger fires no pointerleave, so it must close the popup anchored to it
   useEffect(
     () => () => {
-      if (api && anchorRef.current) {
-        api.release(anchorRef.current);
-        anchorRef.current = null;
-      }
+      if (api && anchorRef.current) api.release(anchorRef.current);
     },
     [api],
   );

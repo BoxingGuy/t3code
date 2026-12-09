@@ -71,6 +71,9 @@ const EMPTY_VISIBLE_TURN_ITEMS_ATOM = Atom.make(EMPTY_VISIBLE_TURN_ITEMS).pipe(
 const EMPTY_CHECKPOINT_SUMMARIES_ATOM = Atom.make<ReadonlyArray<ThreadCheckpointSummary>>(
   Object.freeze([]),
 ).pipe(Atom.withLabel("web-thread-checkpoint-summaries:empty"));
+const EMPTY_ASSISTANT_MESSAGE_TEXT_ATOM = Atom.make<string | null>(null).pipe(
+  Atom.withLabel("web-assistant-message-text:empty"),
+);
 const EMPTY_LAST_VISITED_AT_ATOM = Atom.make<DateTime.Utc | null>(null).pipe(
   Atom.withLabel("web-thread-last-visited:empty"),
 );
@@ -262,25 +265,15 @@ export function useTimelineVisibleTurnItems(
   );
 }
 
-/** Synchronously reads one assistant message's live text, or null when absent. */
-export function readAssistantMessageText(
+/** One assistant message's live text, or null when the thread does not hold the item. */
+export function useAssistantMessageText(
   ref: ScopedThreadRef | null,
   itemId: string | undefined,
 ): string | null {
-  if (ref === null || itemId === undefined) return null;
-  return appAtomRegistry.get(environmentThreadDetails.assistantMessageTextAtom(ref, itemId));
-}
-
-/** Subscribes directly to one assistant message's live text without re-rendering on every raw delta. */
-export function subscribeAssistantMessageText(
-  ref: ScopedThreadRef,
-  itemId: string,
-  listener: (text: string | null) => void,
-): () => void {
-  return appAtomRegistry.subscribe(
-    environmentThreadDetails.assistantMessageTextAtom(ref, itemId),
-    listener,
-    { immediate: true },
+  return useAtomValue(
+    ref === null || itemId === undefined
+      ? EMPTY_ASSISTANT_MESSAGE_TEXT_ATOM
+      : environmentThreadDetails.assistantMessageTextAtom(ref, itemId),
   );
 }
 
@@ -420,6 +413,14 @@ export function readEnvironmentSupportsAutoSettleOptOut(environmentId: Environme
   );
 }
 
+/** Whether the environment's Labs → Thread groups setting is on. */
+export function readEnvironmentThreadGroupsEnabled(environmentId: EnvironmentId): boolean {
+  return (
+    appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.settings
+      .threadGroupsEnabled === true
+  );
+}
+
 export function readEnvironmentThreadRefs(
   environmentId: EnvironmentId,
 ): ReadonlyArray<ScopedThreadRef> {
@@ -473,17 +474,12 @@ export function selectThreadRelationshipShells(
 
 const relationshipShellsAtomFamily = Atom.family((key: string) => {
   const ref = parseThreadKey(key);
-  const quietThreadAtom = environmentThreadDetails.quietThreadAtom(ref);
-  const environmentThreadsAtom = environmentThreadShells.environmentThreadsAtom(ref.environmentId);
   let previous: ReadonlyArray<OrchestrationV2ThreadShell> = [];
   return Atom.make((get) => {
-    get.addFinalizer(() => {
-      previous = [];
-    });
     const next = selectThreadRelationshipShells(
       ref.threadId,
-      get(quietThreadAtom)?.projection ?? null,
-      get(environmentThreadsAtom),
+      get(environmentThreadDetails.quietThreadAtom(ref))?.projection ?? null,
+      get(environmentThreadShells.environmentThreadsAtom(ref.environmentId)),
     ).map(
       (thread) =>
         get(
@@ -496,7 +492,7 @@ const relationshipShellsAtomFamily = Atom.family((key: string) => {
     if (arrayElementsEqual(previous, next)) return previous;
     previous = next;
     return next;
-  }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`web-thread-relationship-shells:${key}`));
+  }).pipe(Atom.withLabel(`web-thread-relationship-shells:${key}`));
 });
 
 export function useThreadRelationshipShells(
@@ -507,11 +503,10 @@ export function useThreadRelationshipShells(
 
 const reopenedRemoteTasksAtomFamily = Atom.family((key: string) => {
   const ref = parseThreadKey(key);
-  const quietThreadAtom = environmentThreadDetails.quietThreadAtom(ref);
   return Atom.make((get) => {
     const reopened = new Set<NodeId>();
     const seen = new Set<string>();
-    const tasks = get(quietThreadAtom)?.projection.subagents ?? [];
+    const tasks = get(environmentThreadDetails.quietThreadAtom(ref))?.projection.subagents ?? [];
     // Follow-ups share a child thread, so only its newest task shows the live work.
     for (const task of tasks.toReversed()) {
       const child = task.remoteChild;
@@ -527,7 +522,7 @@ const reopenedRemoteTasksAtomFamily = Atom.family((key: string) => {
       }
     }
     return reopened;
-  }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`web-reopened-remote-tasks:${key}`));
+  }).pipe(Atom.withLabel(`web-reopened-remote-tasks:${key}`));
 });
 
 /** Remote tasks that finished but whose thread on a connected environment is at work again. */

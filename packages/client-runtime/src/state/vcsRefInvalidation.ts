@@ -91,7 +91,6 @@ export const invalidateCachedVcsRefs = (
   );
 
 // Ref digests from each cwd's last status refresh; cleared when ref-changing commands settle.
-const REFS_DIGEST_CACHE_LIMIT = 64;
 const refsDigestsByEnvironment = Atom.family((environmentId: EnvironmentId) =>
   Atom.make<ReadonlyMap<string, string>>(new Map()).pipe(
     Atom.keepAlive,
@@ -121,14 +120,8 @@ export const invalidateCachedVcsRefsIfChanged = Effect.fn("VcsRefsState.invalida
     yield* clearCachedVcsRefs(registry, target, () => {
       registry.update(digestsAtom, (digests) => {
         const next = new Map(digests);
-        next.delete(target.cwd);
-        if (refsDigest !== undefined && !isStale()) {
-          next.set(target.cwd, refsDigest);
-          if (next.size > REFS_DIGEST_CACHE_LIMIT) {
-            const oldest = next.keys().next();
-            if (oldest.done !== true) next.delete(oldest.value);
-          }
-        }
+        if (refsDigest === undefined || isStale()) next.delete(target.cwd);
+        else next.set(target.cwd, refsDigest);
         return next;
       });
     });

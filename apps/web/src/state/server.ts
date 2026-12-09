@@ -47,21 +47,23 @@ export const environmentServerConfigsAtom = createEnvironmentServerConfigsAtom({
   serverConfigValueAtom: serverEnvironment.configValueAtom,
 });
 
-interface PrimaryServerConfigState {
+interface PrimaryServerState {
   readonly config: ServerConfig | null;
   readonly latestEvent: ServerConfigStreamEvent | null;
+  readonly welcome: ServerLifecycleWelcomePayload | null;
 }
 
 export const EMPTY_SERVER_PROVIDERS: ReadonlyArray<ServerProvider> = [];
-const EMPTY_PRIMARY_SERVER_CONFIG_STATE: PrimaryServerConfigState = {
+const EMPTY_PRIMARY_SERVER_STATE: PrimaryServerState = {
   config: null,
   latestEvent: null,
+  welcome: null,
 };
 
-const primaryServerConfigStateAtom = Atom.make((get): PrimaryServerConfigState => {
+const primaryServerStateAtom = Atom.make((get): PrimaryServerState => {
   const environmentId = get(primaryEnvironmentIdAtom);
   if (environmentId === null) {
-    return EMPTY_PRIMARY_SERVER_CONFIG_STATE;
+    return EMPTY_PRIMARY_SERVER_STATE;
   }
 
   const target = { environmentId, input: {} };
@@ -69,16 +71,18 @@ const primaryServerConfigStateAtom = Atom.make((get): PrimaryServerConfigState =
     get(serverEnvironment.configProjection(target)),
     () => null,
   );
+  const welcome = AsyncResult.getOrElse(get(serverEnvironment.welcome(target)), () => null);
 
   return {
     config: get(serverEnvironment.configValueAtom(environmentId)),
     // A cached snapshot can carry keybinding issues the user fixed while the app was closed.
     latestEvent: configProjection?.source === "live" ? configProjection.latestEvent : null,
+    welcome,
   };
 }).pipe(Atom.withLabel("web-primary-server-state"));
 
 export const primaryServerConfigAtom = Atom.make(
-  (get): ServerConfig | null => get(primaryServerConfigStateAtom).config,
+  (get): ServerConfig | null => get(primaryServerStateAtom).config,
 ).pipe(Atom.withLabel("web-primary-server-config"));
 
 // The config cache can outlive the session and predate an opt-out.
@@ -90,19 +94,12 @@ export const primaryRelayTracingAllowedAtom = Atom.make((get): boolean | null =>
 }).pipe(Atom.withLabel("web-primary-relay-tracing-allowed"));
 
 export const primaryServerConfigEventAtom = Atom.make(
-  (get): ServerConfigStreamEvent | null => get(primaryServerConfigStateAtom).latestEvent,
+  (get): ServerConfigStreamEvent | null => get(primaryServerStateAtom).latestEvent,
 ).pipe(Atom.withLabel("web-primary-server-config-event"));
 
-export const primaryServerWelcomeAtom = Atom.make((get): ServerLifecycleWelcomePayload | null => {
-  const environmentId = get(primaryEnvironmentIdAtom);
-  if (environmentId === null) {
-    return null;
-  }
-  return AsyncResult.getOrElse(
-    get(serverEnvironment.welcome({ environmentId, input: {} })),
-    () => null,
-  );
-}).pipe(Atom.withLabel("web-primary-server-welcome"));
+export const primaryServerWelcomeAtom = Atom.make(
+  (get): ServerLifecycleWelcomePayload | null => get(primaryServerStateAtom).welcome,
+).pipe(Atom.withLabel("web-primary-server-welcome"));
 
 export const primaryServerLegacyThreadMigrationAtom = Atom.make(
   (get): ServerLifecycleLegacyThreadMigrationPayload | null => {

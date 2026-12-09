@@ -153,34 +153,17 @@ export const disallowedDriverReason = (
  * from an instance's own variables they are ignored when the policy locks launch arguments.
  */
 const LAUNCH_OVERRIDE_VARIABLES = ["T3CODE_CODEX_LAUNCH_ARGS"] as const;
-const SERVER_INJECTED_MALLOC_DEFAULTS: ReadonlyArray<readonly [string, string]> = [
-  ["MALLOC_ARENA_MAX", "2"],
-  ["MALLOC_TRIM_THRESHOLD_", "131072"],
-  ["MALLOC_MMAP_THRESHOLD_", "131072"],
-];
 
 /** The environment provider drivers launch from under the policy clients were told about. */
 export const providerHostEnvironment = (
   summary: ManagedPolicySummary | undefined,
   environment: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv => {
-  const stripMalloc = SERVER_INJECTED_MALLOC_DEFAULTS.some(
-    ([key, value]) => environment[key] === value,
-  );
-  if (summary === undefined && !stripMalloc) return environment;
+  if (summary === undefined) return environment;
   const next = { ...environment };
-  if (stripMalloc) {
-    for (const [key, value] of SERVER_INJECTED_MALLOC_DEFAULTS) {
-      if (next[key] === value) {
-        delete next[key];
-      }
-    }
-  }
-  if (summary !== undefined) {
-    for (const name of Object.keys(next)) {
-      if (LAUNCH_OVERRIDE_VARIABLES.some((override) => override === name.toUpperCase())) {
-        delete next[name];
-      }
+  for (const name of Object.keys(next)) {
+    if (LAUNCH_OVERRIDE_VARIABLES.some((override) => override === name.toUpperCase())) {
+      delete next[name];
     }
   }
   // Drivers keep this object, so PATH reads through to the host for a refresh after launch to reach them.

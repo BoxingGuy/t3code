@@ -21,7 +21,6 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -52,7 +51,6 @@ const MEMORY_PRESSURE_REQUEST_TIMEOUT = Duration.seconds(1);
 const HISTORY_REQUEST_TIMEOUT = Duration.seconds(15);
 const INITIAL_RESTART_DELAY = Duration.millis(500);
 const MAX_RESTART_DELAY = Duration.seconds(10);
-const IDLE_SHUTDOWN_DELAY = Duration.seconds(15);
 const FAILURE_WINDOW_MS = 60_000;
 const MAX_FAILURES_PER_WINDOW = 5;
 
@@ -175,7 +173,6 @@ export interface NativeTelemetryClientHealth {
   readonly lastSampleAt: Option.Option<DateTime.Utc>;
   readonly lastError: Option.Option<string>;
   readonly restartCount: number;
-  readonly generation?: number;
   readonly sampleIntervalMs: number;
 }
 
@@ -229,7 +226,6 @@ interface ClientState {
   readonly lastSampleAt: Option.Option<DateTime.Utc>;
   readonly lastError: Option.Option<string>;
   readonly restartCount: number;
-  readonly generation: number;
 }
 
 export interface CollectionControl {
@@ -253,7 +249,6 @@ const initialState: ClientState = {
   lastSampleAt: Option.none(),
   lastError: Option.none(),
   restartCount: 0,
-  generation: 0,
 };
 
 function toHealth(state: ClientState, sampleIntervalMs: number): NativeTelemetryClientHealth {
@@ -263,7 +258,6 @@ function toHealth(state: ClientState, sampleIntervalMs: number): NativeTelemetry
     lastSampleAt: state.lastSampleAt,
     lastError: state.lastError,
     restartCount: state.restartCount,
-    generation: state.generation,
     sampleIntervalMs,
   };
 }
@@ -436,25 +430,8 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
   const snapshots = yield* PubSub.sliding<NativeTelemetrySnapshot>(8);
   const healthChanges = yield* PubSub.sliding<NativeTelemetryClientHealth>(4);
   const retryQueue = yield* Queue.sliding<void>(1);
-  const demandQueue = yield* Queue.sliding<void>(1);
-  const idleSignalQueue = yield* Queue.sliding<void>(1);
-  const activeRequests = yield* Ref.make(0);
-  const readyWaiters = yield* Ref.make<
-    ReadonlyArray<Deferred.Deferred<void, NativeTelemetryClientError>>
-  >([]);
   const commandMutex = yield* Semaphore.make(1);
   const controlMutex = yield* Semaphore.make(1);
-
-  const hasDemand = Effect.all([Ref.get(collectionControl), Ref.get(activeRequests)]).pipe(
-    Effect.map(([control, pending]) => control.liveSubscriberCount > 0 || pending > 0),
-  );
-
-  const resolveReadyWaiters = (exit: Exit.Exit<void, NativeTelemetryClientError>) =>
-    Ref.modify(readyWaiters, (waiters) => [waiters, [] as typeof waiters] as const).pipe(
-      Effect.flatMap((waiters) =>
-        Effect.forEach(waiters, (deferred) => Deferred.done(deferred, exit), { discard: true }),
-      ),
-    );
   const currentHealth = Effect.all([Ref.get(state), Ref.get(collectionControl)]).pipe(
     Effect.map(([current, control]) => toHealth(current, control.sampleIntervalMs)),
   );
@@ -670,7 +647,7 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
         hello: Option.none(),
       }));
       yield* publishHealth;
-      const generation = (yield* Ref.get(state)).generation;
+      const generation = (yield* Ref.get(state)).restartCount;
 
       const helloDeferred = yield* Deferred.make<ResourceMonitorHelloEvent>();
       const eventFiber = yield* handle.stdout.pipe(
@@ -753,7 +730,6 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
         type: "setExternalProcesses",
         processes: [...(yield* Ref.get(externalProcesses))],
       });
-      yield* resolveReadyWaiters(Exit.void);
 
       const exitEffect = handle.exitCode.pipe(
         Effect.mapError(
@@ -770,25 +746,7 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
       const decoderEffect = Fiber.join(eventFiber).pipe(
         Effect.andThen(Effect.fail(new NativeTelemetryStreamClosed())),
       );
-      const idleWatchEffect: Effect.Effect<void, never> = Effect.gen(function* () {
-        while (true) {
-          if (yield* hasDemand) {
-            yield* Queue.take(idleSignalQueue);
-            continue;
-          }
-          const outcome = yield* Queue.take(idleSignalQueue).pipe(
-            Effect.as("activity" as const),
-            Effect.timeoutOrElse({
-              duration: IDLE_SHUTDOWN_DELAY,
-              orElse: () => Effect.succeed("idle" as const),
-            }),
-          );
-          if (outcome === "idle" && !(yield* hasDemand)) {
-            return;
-          }
-        }
-      });
-      return yield* Effect.raceFirst(Effect.raceFirst(exitEffect, decoderEffect), idleWatchEffect);
+      return yield* Effect.raceFirst(exitEffect, decoderEffect);
     }),
   ).pipe(
     Effect.ensuring(
@@ -804,25 +762,9 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
     let restartAttempt = 0;
 
     while (true) {
-      // Park with zero child processes and zero timers until a live subscriber or query demands telemetry.
-      while (!(yield* hasDemand)) {
-        yield* Queue.take(demandQueue);
-      }
-
       const result = yield* Effect.result(runAttempt);
       if (Result.isSuccess(result)) {
-        failures = [];
-        restartAttempt = 0;
-        yield* Ref.update(state, (current) => ({
-          ...current,
-          status: "starting" as const,
-          handle: Option.none(),
-          hello: Option.none(),
-          lastError: Option.none(),
-          generation: current.generation + 1,
-        }));
-        yield* publishHealth;
-        continue;
+        return;
       }
 
       const error = result.failure;
@@ -839,16 +781,9 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
         hello: Option.none(),
         lastError: Option.some(errorMessage(error)),
         restartCount: current.restartCount + 1,
-        generation: current.generation + 1,
       }));
       yield* publishHealth;
       yield* failPending(error);
-      yield* resolveReadyWaiters(Exit.fail(error));
-
-      if (!(yield* hasDemand)) {
-        restartAttempt = 0;
-        continue;
-      }
 
       if (exhausted) {
         yield* Queue.take(retryQueue);
@@ -946,68 +881,6 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
         sampleIntervalMs: resolveNativeSampleIntervalMs(current.hostPower, liveSubscriberCount),
       };
     });
-    if (delta > 0) {
-      yield* Queue.offer(demandQueue, undefined);
-    }
-    yield* Queue.offer(idleSignalQueue, undefined);
-  });
-
-  const withRequestDemand = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-    Effect.acquireUseRelease(
-      Ref.update(activeRequests, (count) => count + 1).pipe(
-        Effect.andThen(Queue.offer(idleSignalQueue, undefined)),
-      ),
-      () => effect,
-      () =>
-        Ref.update(activeRequests, (count) => Math.max(0, count - 1)).pipe(
-          Effect.andThen(Queue.offer(idleSignalQueue, undefined)),
-        ),
-    );
-
-  const ensureReady: Effect.Effect<
-    ChildProcessSpawner.ChildProcessHandle,
-    NativeTelemetryClientError
-  > = Effect.gen(function* () {
-    const current = yield* Ref.get(state);
-    if (canCommandNativeTelemetrySidecar(current.status, Option.isSome(current.handle))) {
-      return Option.getOrThrow(current.handle);
-    }
-    const waiter = yield* Deferred.make<void, NativeTelemetryClientError>();
-    yield* Ref.update(readyWaiters, (waiters) => [...waiters, waiter]);
-    const rechecked = yield* Ref.get(state);
-    if (canCommandNativeTelemetrySidecar(rechecked.status, Option.isSome(rechecked.handle))) {
-      yield* Ref.update(readyWaiters, (waiters) => waiters.filter((entry) => entry !== waiter));
-      return Option.getOrThrow(rechecked.handle);
-    }
-    yield* Queue.offer(demandQueue, undefined);
-    yield* Queue.offer(idleSignalQueue, undefined);
-    if (canRequestNativeTelemetryRetry(rechecked.status, Option.isSome(rechecked.handle))) {
-      yield* Queue.offer(retryQueue, undefined);
-    }
-    yield* Deferred.await(waiter).pipe(
-      Effect.timeoutOption(HANDSHAKE_TIMEOUT),
-      Effect.ensuring(
-        Ref.update(readyWaiters, (waiters) => waiters.filter((entry) => entry !== waiter)),
-      ),
-      Effect.flatMap(
-        Option.match({
-          onNone: () =>
-            Effect.fail(
-              new NativeTelemetryUnavailable({
-                reason: "sidecar did not become ready in time",
-              }),
-            ),
-          onSome: () => Effect.void,
-        }),
-      ),
-    );
-    const ready = yield* Ref.get(state);
-    if (!canCommandNativeTelemetrySidecar(ready.status, Option.isSome(ready.handle))) {
-      return yield* new NativeTelemetryUnavailable({
-        reason: Option.getOrElse(ready.lastError, () => "sidecar is not running"),
-      });
-    }
-    return Option.getOrThrow(ready.handle);
   });
 
   const liveSnapshots = Stream.unwrap(
@@ -1036,204 +909,211 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
   const readHistory: NativeTelemetryClient["Service"]["readHistory"] = Effect.fn(
     "NativeTelemetryClient.readHistory",
   )(function* (windowMs) {
-    return yield* withRequestDemand(
-      Effect.gen(function* () {
-        const handle = yield* ensureReady;
-        const requestId = yield* random.uuidV4().pipe(
-          Effect.mapError(
-            (cause) =>
-              new NativeTelemetryCommandFailed({
-                operation: "createHistoryRequestId",
-                cause,
-              }),
-          ),
-        );
-        const deferred = yield* Deferred.make<
-          ReadonlyArray<ResourceMonitorSnapshotEvent>,
-          NativeTelemetryClientError
-        >();
-        yield* Ref.update(pendingHistories, (pending) => {
-          const next = new Map(pending);
-          next.set(requestId, { deferred, snapshots: [] });
-          return next;
-        });
-        return yield* writeCommand(handle, {
-          version: RESOURCE_MONITOR_PROTOCOL_VERSION,
-          type: "readHistory",
-          requestId,
-          windowMs: Math.max(0, Math.round(windowMs)),
-        }).pipe(
-          Effect.andThen(
-            Deferred.await(deferred).pipe(
-              Effect.timeoutOption(HISTORY_REQUEST_TIMEOUT),
-              Effect.flatMap(
-                Option.match({
-                  onNone: () =>
-                    Effect.fail(
-                      new NativeTelemetryRequestTimedOut({
-                        operation: "readHistory",
-                        timeoutMs: Duration.toMillis(HISTORY_REQUEST_TIMEOUT),
-                      }),
-                    ),
-                  onSome: Effect.succeed,
-                }),
-              ),
-            ),
-          ),
-          Effect.ensuring(
-            Ref.update(pendingHistories, (pending) => {
-              const next = new Map(pending);
-              next.delete(requestId);
-              return next;
+    const current = yield* Ref.get(state);
+    if (!canCommandNativeTelemetrySidecar(current.status, Option.isSome(current.handle))) {
+      return yield* new NativeTelemetryUnavailable({
+        reason: Option.getOrElse(current.lastError, () => "sidecar is not running"),
+      });
+    }
+    const requestId = yield* random.uuidV4().pipe(
+      Effect.mapError(
+        (cause) =>
+          new NativeTelemetryCommandFailed({
+            operation: "createHistoryRequestId",
+            cause,
+          }),
+      ),
+    );
+    const deferred = yield* Deferred.make<
+      ReadonlyArray<ResourceMonitorSnapshotEvent>,
+      NativeTelemetryClientError
+    >();
+    yield* Ref.update(pendingHistories, (pending) => {
+      const next = new Map(pending);
+      next.set(requestId, { deferred, snapshots: [] });
+      return next;
+    });
+    return yield* writeCommand(Option.getOrThrow(current.handle), {
+      version: RESOURCE_MONITOR_PROTOCOL_VERSION,
+      type: "readHistory",
+      requestId,
+      windowMs: Math.max(0, Math.round(windowMs)),
+    }).pipe(
+      Effect.andThen(
+        Deferred.await(deferred).pipe(
+          Effect.timeoutOption(HISTORY_REQUEST_TIMEOUT),
+          Effect.flatMap(
+            Option.match({
+              onNone: () =>
+                Effect.fail(
+                  new NativeTelemetryRequestTimedOut({
+                    operation: "readHistory",
+                    timeoutMs: Duration.toMillis(HISTORY_REQUEST_TIMEOUT),
+                  }),
+                ),
+              onSome: Effect.succeed,
             }),
           ),
-        );
-      }),
+        ),
+      ),
+      Effect.ensuring(
+        Ref.update(pendingHistories, (pending) => {
+          const next = new Map(pending);
+          next.delete(requestId);
+          return next;
+        }),
+      ),
     );
   });
 
-  const sampleNow: NativeTelemetryClient["Service"]["sampleNow"] = withRequestDemand(
-    Effect.gen(function* () {
-      const handle = yield* ensureReady;
-
-      const requestId = yield* random.uuidV4().pipe(
-        Effect.mapError(
-          (cause) =>
-            new NativeTelemetryCommandFailed({
-              operation: "createRequestId",
-              cause,
-            }),
-        ),
-      );
-      const deferred = yield* Deferred.make<NativeTelemetrySnapshot, NativeTelemetryClientError>();
-      yield* Ref.update(pendingSamples, (pending) => {
-        const next = new Map(pending);
-        next.set(requestId, deferred);
-        return next;
+  const sampleNow: NativeTelemetryClient["Service"]["sampleNow"] = Effect.gen(function* () {
+    const current = yield* Ref.get(state);
+    if (!canCommandNativeTelemetrySidecar(current.status, Option.isSome(current.handle))) {
+      return yield* new NativeTelemetryUnavailable({
+        reason: Option.getOrElse(current.lastError, () => "sidecar is not running"),
       });
-      return yield* writeCommand(handle, {
-        version: RESOURCE_MONITOR_PROTOCOL_VERSION,
-        type: "sampleNow",
-        requestId,
-      }).pipe(
-        Effect.andThen(
-          Deferred.await(deferred).pipe(
-            Effect.timeoutOption(SAMPLE_REQUEST_TIMEOUT),
-            Effect.flatMap(
-              Option.match({
-                onNone: () =>
-                  Effect.fail(
-                    new NativeTelemetryRequestTimedOut({
-                      operation: "sampleNow",
-                      timeoutMs: Duration.toMillis(SAMPLE_REQUEST_TIMEOUT),
-                    }),
-                  ),
-                onSome: Effect.succeed,
-              }),
-            ),
+    }
+
+    const requestId = yield* random.uuidV4().pipe(
+      Effect.mapError(
+        (cause) =>
+          new NativeTelemetryCommandFailed({
+            operation: "createRequestId",
+            cause,
+          }),
+      ),
+    );
+    const deferred = yield* Deferred.make<NativeTelemetrySnapshot, NativeTelemetryClientError>();
+    yield* Ref.update(pendingSamples, (pending) => {
+      const next = new Map(pending);
+      next.set(requestId, deferred);
+      return next;
+    });
+    return yield* writeCommand(Option.getOrThrow(current.handle), {
+      version: RESOURCE_MONITOR_PROTOCOL_VERSION,
+      type: "sampleNow",
+      requestId,
+    }).pipe(
+      Effect.andThen(
+        Deferred.await(deferred).pipe(
+          Effect.timeoutOption(SAMPLE_REQUEST_TIMEOUT),
+          Effect.flatMap(
+            Option.match({
+              onNone: () =>
+                Effect.fail(
+                  new NativeTelemetryRequestTimedOut({
+                    operation: "sampleNow",
+                    timeoutMs: Duration.toMillis(SAMPLE_REQUEST_TIMEOUT),
+                  }),
+                ),
+              onSome: Effect.succeed,
+            }),
           ),
         ),
+      ),
+      Effect.ensuring(
+        Ref.update(pendingSamples, (pending) => {
+          const next = new Map(pending);
+          next.delete(requestId);
+          return next;
+        }),
+      ),
+    );
+  });
+
+  const processTable = Effect.fnUntraced(function* (identities: boolean) {
+    const current = yield* Ref.get(state);
+    if (!canCommandNativeTelemetrySidecar(current.status, Option.isSome(current.handle))) {
+      return yield* new NativeTelemetryUnavailable({
+        reason: Option.getOrElse(current.lastError, () => "sidecar is not running"),
+      });
+    }
+
+    if (identities && !Option.getOrUndefined(current.hello)?.capabilities.processIdentities) {
+      return yield* new NativeTelemetryUnavailable({ reason: "process identities unavailable" });
+    }
+
+    // A busy monitor must leave time for the cleanup tracker's ps fallback.
+    const timeout = identities ? Duration.millis(250) : PROCESS_TABLE_REQUEST_TIMEOUT;
+    const requestId = yield* random
+      .uuidV4()
+      .pipe(
+        Effect.mapError(
+          (cause) => new NativeTelemetryCommandFailed({ operation: "createRequestId", cause }),
+        ),
+      );
+    const deferred = yield* Deferred.make<
+      ReadonlyArray<ResourceMonitorProcessTableEntry>,
+      NativeTelemetryClientError
+    >();
+    yield* Ref.update(pendingProcessTables, (pending) => {
+      const next = new Map(pending);
+      next.set(requestId, deferred);
+      return next;
+    });
+    const write = writeCommand(Option.getOrThrow(current.handle), {
+      version: RESOURCE_MONITOR_PROTOCOL_VERSION,
+      type: "processTable",
+      ...(identities ? { identities } : {}),
+      requestId,
+    });
+    return yield* requestProcessTable(write, deferred, timeout).pipe(
+      Effect.ensuring(
+        Ref.update(pendingProcessTables, (pending) => {
+          const next = new Map(pending);
+          next.delete(requestId);
+          return next;
+        }),
+      ),
+    );
+  });
+
+  const memoryPressureLevel: NativeTelemetryClient["Service"]["memoryPressureLevel"] = Effect.gen(
+    function* () {
+      const current = yield* Ref.get(state);
+      if (!canCommandNativeTelemetrySidecar(current.status, Option.isSome(current.handle))) {
+        return yield* new NativeTelemetryUnavailable({
+          reason: Option.getOrElse(current.lastError, () => "sidecar is not running"),
+        });
+      }
+      const requestId = yield* random
+        .uuidV4()
+        .pipe(
+          Effect.mapError(
+            (cause) => new NativeTelemetryCommandFailed({ operation: "createRequestId", cause }),
+          ),
+        );
+      const deferred = yield* Deferred.make<number | null, NativeTelemetryClientError>();
+      yield* Ref.update(pendingPressureLevels, (pending) =>
+        new Map(pending).set(requestId, deferred),
+      );
+      // The timeout covers the write too: another command can hold the pipe under backpressure.
+      return yield* writeCommand(Option.getOrThrow(current.handle), {
+        version: RESOURCE_MONITOR_PROTOCOL_VERSION,
+        type: "memoryPressure",
+        requestId,
+      }).pipe(
+        Effect.andThen(Deferred.await(deferred)),
+        Effect.timeoutOrElse({
+          duration: MEMORY_PRESSURE_REQUEST_TIMEOUT,
+          orElse: () =>
+            Effect.fail(
+              new NativeTelemetryRequestTimedOut({
+                operation: "memoryPressure",
+                timeoutMs: Duration.toMillis(MEMORY_PRESSURE_REQUEST_TIMEOUT),
+              }),
+            ),
+        }),
         Effect.ensuring(
-          Ref.update(pendingSamples, (pending) => {
+          Ref.update(pendingPressureLevels, (pending) => {
             const next = new Map(pending);
             next.delete(requestId);
             return next;
           }),
         ),
       );
-    }),
+    },
   );
-
-  const processTable = Effect.fnUntraced(function* (identities: boolean) {
-    return yield* withRequestDemand(
-      Effect.gen(function* () {
-        const handle = yield* ensureReady;
-        const current = yield* Ref.get(state);
-        if (identities && !Option.getOrUndefined(current.hello)?.capabilities.processIdentities) {
-          return yield* new NativeTelemetryUnavailable({
-            reason: "process identities unavailable",
-          });
-        }
-
-        // A busy monitor must leave time for the cleanup tracker's ps fallback.
-        const timeout = identities ? Duration.millis(250) : PROCESS_TABLE_REQUEST_TIMEOUT;
-        const requestId = yield* random
-          .uuidV4()
-          .pipe(
-            Effect.mapError(
-              (cause) => new NativeTelemetryCommandFailed({ operation: "createRequestId", cause }),
-            ),
-          );
-        const deferred = yield* Deferred.make<
-          ReadonlyArray<ResourceMonitorProcessTableEntry>,
-          NativeTelemetryClientError
-        >();
-        yield* Ref.update(pendingProcessTables, (pending) => {
-          const next = new Map(pending);
-          next.set(requestId, deferred);
-          return next;
-        });
-        const write = writeCommand(handle, {
-          version: RESOURCE_MONITOR_PROTOCOL_VERSION,
-          type: "processTable",
-          ...(identities ? { identities } : {}),
-          requestId,
-        });
-        return yield* requestProcessTable(write, deferred, timeout).pipe(
-          Effect.ensuring(
-            Ref.update(pendingProcessTables, (pending) => {
-              const next = new Map(pending);
-              next.delete(requestId);
-              return next;
-            }),
-          ),
-        );
-      }),
-    );
-  });
-
-  const memoryPressureLevel: NativeTelemetryClient["Service"]["memoryPressureLevel"] =
-    withRequestDemand(
-      Effect.gen(function* () {
-        const handle = yield* ensureReady;
-        const requestId = yield* random
-          .uuidV4()
-          .pipe(
-            Effect.mapError(
-              (cause) => new NativeTelemetryCommandFailed({ operation: "createRequestId", cause }),
-            ),
-          );
-        const deferred = yield* Deferred.make<number | null, NativeTelemetryClientError>();
-        yield* Ref.update(pendingPressureLevels, (pending) =>
-          new Map(pending).set(requestId, deferred),
-        );
-        // The timeout covers the write too: another command can hold the pipe under backpressure.
-        return yield* writeCommand(handle, {
-          version: RESOURCE_MONITOR_PROTOCOL_VERSION,
-          type: "memoryPressure",
-          requestId,
-        }).pipe(
-          Effect.andThen(Deferred.await(deferred)),
-          Effect.timeoutOrElse({
-            duration: MEMORY_PRESSURE_REQUEST_TIMEOUT,
-            orElse: () =>
-              Effect.fail(
-                new NativeTelemetryRequestTimedOut({
-                  operation: "memoryPressure",
-                  timeoutMs: Duration.toMillis(MEMORY_PRESSURE_REQUEST_TIMEOUT),
-                }),
-              ),
-          }),
-          Effect.ensuring(
-            Ref.update(pendingPressureLevels, (pending) => {
-              const next = new Map(pending);
-              next.delete(requestId);
-              return next;
-            }),
-          ),
-        );
-      }),
-    );
 
   const health = currentHealth;
 
@@ -1263,10 +1143,7 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
       Effect.flatMap((current) =>
         !canRequestNativeTelemetryRetry(current.status, Option.isSome(current.handle))
           ? Effect.succeed(false)
-          : Queue.offer(demandQueue, undefined).pipe(
-              Effect.andThen(Queue.offer(retryQueue, undefined)),
-              Effect.as(true),
-            ),
+          : Queue.offer(retryQueue, undefined).pipe(Effect.as(true)),
       ),
     ),
     health,
@@ -1279,7 +1156,7 @@ export const layer = Layer.effect(NativeTelemetryClient, make());
 export const layerTest = (
   overrides: Partial<NativeTelemetryClient["Service"]> = {},
 ): Layer.Layer<NativeTelemetryClient> => {
-  const health: Effect.Effect<NativeTelemetryClientHealth> =
+  const health =
     overrides.health ??
     Effect.succeed({
       status: "unavailable" as const,
@@ -1287,7 +1164,6 @@ export const layerTest = (
       lastSampleAt: Option.none<DateTime.Utc>(),
       lastError: Option.some("Resource monitor test implementation is unavailable."),
       restartCount: 0,
-      generation: 0,
       sampleIntervalMs: IDLE_SAMPLE_INTERVAL_MS,
     });
   return Layer.succeed(

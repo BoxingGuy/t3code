@@ -20,7 +20,6 @@ import {
 } from "@t3tools/shared/remote";
 
 import { PrimaryEnvironmentHttpClient } from "./httpClient";
-import { isPrimaryEnvironmentStartingError } from "./target";
 import { runPrimaryHttp } from "../../lib/runtime";
 import { msg } from "gt-react";
 import { m } from "../../i18n/messages";
@@ -271,12 +270,10 @@ async function waitForAuthenticatedSessionAfterBootstrap(): Promise<AuthSessionS
 
 const TRANSIENT_BOOTSTRAP_STATUS_CODES = new Set([502, 503, 504]);
 const BOOTSTRAP_RETRY_TIMEOUT_MS = 15_000;
-const BOOTSTRAP_RETRY_INITIAL_STEP_MS = 50;
-const BOOTSTRAP_RETRY_MAX_STEP_MS = 500;
+const BOOTSTRAP_RETRY_STEP_MS = 500;
 
 async function retryTransientBootstrap<T>(operation: () => Promise<T>): Promise<T> {
   const startedAt = Date.now();
-  let delayMs = BOOTSTRAP_RETRY_INITIAL_STEP_MS;
   while (true) {
     try {
       return await operation();
@@ -289,8 +286,7 @@ async function retryTransientBootstrap<T>(operation: () => Promise<T>): Promise<
         throw error;
       }
 
-      await waitForBootstrapRetry(delayMs);
-      delayMs = Math.min(delayMs * 2, BOOTSTRAP_RETRY_MAX_STEP_MS);
+      await waitForBootstrapRetry(BOOTSTRAP_RETRY_STEP_MS);
     }
   }
 }
@@ -302,15 +298,8 @@ function waitForBootstrapRetry(delayMs: number): Promise<void> {
 }
 
 function isTransientBootstrapError(error: unknown): boolean {
-  if (isPrimaryEnvironmentStartingError(error)) {
-    return true;
-  }
   if (isPrimaryEnvironmentRequestError(error)) {
-    return (
-      TRANSIENT_BOOTSTRAP_STATUS_CODES.has(error.status) ||
-      isTransportError(error.cause) ||
-      isPrimaryEnvironmentStartingError(error.cause)
-    );
+    return TRANSIENT_BOOTSTRAP_STATUS_CODES.has(error.status) || isTransportError(error.cause);
   }
 
   if (error instanceof TypeError) {
@@ -402,20 +391,19 @@ export async function resolveInitialServerAuthGateState(): Promise<ServerAuthGat
           return bootstrapServerAuth(urlCredential);
         })
     : bootstrapServerAuth(urlCredential);
-  const settledPromise: Promise<ServerAuthGateState> = nextPromise
+  bootstrapPromise = nextPromise;
+  return nextPromise
     .then((result) => {
-      if (bootstrapPromise === settledPromise && result.status === "authenticated") {
+      if (bootstrapPromise === nextPromise && result.status === "authenticated") {
         resolvedAuthenticatedGateState = result;
       }
       return result;
     })
     .finally(() => {
-      if (bootstrapPromise === settledPromise) {
+      if (bootstrapPromise === nextPromise) {
         bootstrapPromise = null;
       }
     });
-  bootstrapPromise = settledPromise;
-  return settledPromise;
 }
 
 export function __resetServerAuthBootstrapForTests() {

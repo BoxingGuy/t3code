@@ -127,7 +127,7 @@ import {
   markAsCompositionReplace,
 } from "~/composer-undo-grouping";
 import { collectInlineContextIds } from "~/lib/composerContextReferences";
-import { resolveDiffThemeName } from "~/lib/diffThemeName";
+import { resolveDiffThemeName } from "~/lib/diffRendering";
 import { isRichTextFormattingShortcut } from "~/keybindings";
 import { cn, isMacPlatform } from "~/lib/utils";
 import { isThreadNavigationShortcut } from "~/keybindings";
@@ -1737,7 +1737,9 @@ function ComposerPromptEditorTiptapInner(
           if (event.key === "Enter") {
             // On Android and iOS ProseMirror replays Enter as a made-up event whose `code` is
             // always "Enter". Restore the real keydown's code: empty for a software keyboard.
-            if (!(event instanceof KeyboardEvent)) {
+            // A thread pop-out's keys are `KeyboardEvent`s of its own window.
+            const editorWindow = view.dom.ownerDocument.defaultView ?? window;
+            if (!(event instanceof editorWindow.KeyboardEvent)) {
               Object.assign(event, { code: lastKeydownCodeRef.current });
             }
             const instance = (view.dom as TiptapEditorHTMLElement).editor;

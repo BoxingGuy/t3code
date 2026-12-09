@@ -13,7 +13,7 @@ import {
   threadPullRequestKeyOf,
 } from "@t3tools/client-runtime/thread-pull-requests";
 import { useMessages } from "gt-react";
-import { lazy, Suspense, type ComponentProps, type MouseEvent as ReactMouseEvent } from "react";
+import type { ComponentProps, MouseEvent as ReactMouseEvent } from "react";
 
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import {
@@ -34,11 +34,7 @@ import {
   useThreadDisplayedPullRequest,
 } from "../ThreadStatusIndicators";
 
-import type { ThreadDetailsPrRow as ThreadDetailsPrRowType } from "./ThreadDetailsPrRow";
-
-const ThreadDetailsPrRow = lazy(() =>
-  import("./ThreadDetailsPrRow").then((module) => ({ default: module.ThreadDetailsPrRow })),
-);
+import { ThreadDetailsPrRow } from "./ThreadDetailsPrRow";
 
 function ThreadDetailsPrLinkRow({
   environmentId,
@@ -93,7 +89,7 @@ function ThreadDetailsPrRows({
   currentLink,
   onOpenLink,
   ...row
-}: ComponentProps<typeof ThreadDetailsPrRowType> & {
+}: ComponentProps<typeof ThreadDetailsPrRow> & {
   threadRef: ScopedThreadRef;
   projectId: ProjectId | null;
   links: ReadonlyArray<ThreadPullRequestLink>;
@@ -193,24 +189,22 @@ export function ThreadDetailsThreadPrRows({
         ) ?? project);
   if (number === undefined || url === undefined) return null;
   return (
-    <Suspense fallback={null}>
-      <ThreadDetailsPrRows
-        threadRef={threadRef}
-        projectId={thread?.projectId ?? null}
-        links={thread?.pullRequests ?? []}
-        currentLink={currentLink}
-        onOpenLink={openPrLink}
-        environmentId={threadRef.environmentId}
-        pr={pr}
-        number={number}
-        reference={currentLink}
-        status={displayed.status}
-        project={rowProject}
-        label={`#${number}${pr?.title.trim() ? `: ${pr.title}` : ""}`}
-        onOpen={(event) => openPrLink(event, url)}
-        composerTarget={composerTarget}
-        {...(onActed ? { onActed } : {})}
-      />
-    </Suspense>
+    <ThreadDetailsPrRows
+      threadRef={threadRef}
+      projectId={thread?.projectId ?? null}
+      links={thread?.pullRequests ?? []}
+      currentLink={currentLink}
+      onOpenLink={openPrLink}
+      environmentId={threadRef.environmentId}
+      pr={pr}
+      number={number}
+      reference={currentLink}
+      status={displayed.status}
+      project={rowProject}
+      label={`#${number}${pr?.title.trim() ? `: ${pr.title}` : ""}`}
+      onOpen={(event) => openPrLink(event, url)}
+      composerTarget={composerTarget}
+      {...(onActed ? { onActed } : {})}
+    />
   );
 }

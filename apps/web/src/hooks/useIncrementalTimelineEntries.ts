@@ -42,10 +42,9 @@ interface ProjectedTimeline {
 
 function createTimelineProjector() {
   let current: ProjectedTimeline | undefined;
-  // Retain derived entries only while their exact snapshot rows stay alive (and, when a
-  // caller passes a remembered timeline, while both stay alive so neither extends the other).
-  const byRows = new WeakMap<TimelineEntriesInput["visibleTurnItems"], ProjectedTimeline>();
-  const byRowsAndRemembered = new WeakMap<
+  // Require both the snapshot rows and the remembered timeline to stay alive so
+  // neither cache extends the lifetime of the other.
+  const byRows = new WeakMap<
     TimelineEntriesInput["visibleTurnItems"],
     WeakMap<ReadonlyArray<TimelineEntry>, ProjectedTimeline>
   >();
@@ -57,7 +56,7 @@ function createTimelineProjector() {
     remembered: ReadonlyArray<TimelineEntry> | null | undefined,
   ) => {
     if (current?.threadKey !== threadKey) {
-      if (current) {
+      if (current && remembered !== undefined) {
         const { input: before, entries } = current.projection;
         if (
           entries.length > 0 &&
@@ -65,24 +64,12 @@ function createTimelineProjector() {
           (before.anchoredMessages?.length ?? 0) === 0 &&
           (before.attachmentUrlById?.size ?? 0) === 0
         ) {
-          if (remembered !== undefined) {
-            byRowsAndRemembered.set(before.visibleTurnItems, new WeakMap([[entries, current]]));
-          } else {
-            byRows.set(before.visibleTurnItems, current);
-          }
+          byRows.set(before.visibleTurnItems, new WeakMap([[entries, current]]));
         }
       }
-      const cached =
-        remembered !== undefined
-          ? remembered
-            ? byRowsAndRemembered.get(input.visibleTurnItems)?.get(remembered)
-            : undefined
-          : byRows.get(input.visibleTurnItems);
+      const cached = remembered ? byRows.get(input.visibleTurnItems)?.get(remembered) : undefined;
       current =
-        cached &&
-        cached.threadKey === threadKey &&
-        cached.locale === locale &&
-        cached.customResolve === customResolve
+        cached && cached.locale === locale && cached.customResolve === customResolve
           ? cached
           : undefined;
     }

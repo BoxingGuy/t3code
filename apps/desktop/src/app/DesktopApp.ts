@@ -21,6 +21,7 @@ import * as DesktopAppActivation from "./DesktopAppActivation.ts";
 import * as DesktopAppIdentity from "./DesktopAppIdentity.ts";
 import * as DesktopBootPrimaryShellSeed from "./DesktopBootPrimaryShellSeed.ts";
 import * as DesktopClerk from "./DesktopClerk.ts";
+import * as DesktopCustomFrontend from "./DesktopCustomFrontend.ts";
 import * as DesktopCliShim from "./DesktopCliShim.ts";
 import * as DesktopCliCommand from "./DesktopCliCommand.ts";
 import * as DesktopApplicationMenu from "../window/DesktopApplicationMenu.ts";
@@ -31,7 +32,6 @@ import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopHomeOwner from "../backend/DesktopHomeOwner.ts";
 import * as DesktopLocalEnvironmentAuth from "../backend/DesktopLocalEnvironmentAuth.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
-import * as DesktopIdleHeapCompaction from "./desktopIdleHeapCompaction.ts";
 import * as DesktopLegacyLocalStorage from "./DesktopLegacyLocalStorage.ts";
 import * as DesktopLifecycle from "./DesktopLifecycle.ts";
 import * as DesktopLinuxUrlHandler from "./DesktopLinuxUrlHandler.ts";
@@ -59,12 +59,7 @@ const DESKTOP_BACKEND_PORT_PROBE_HOSTS = ["127.0.0.1", "0.0.0.0", "::"] as const
 const LINUX_DESKTOP_BACKEND_PORT_PROBE_HOSTS = ["0.0.0.0", "::"] as const;
 const PORT_SCAN_BATCH_SIZE = 4;
 const DEFERRED_DESKTOP_SERVICES_LOAD_FALLBACK = Duration.seconds(5);
-const DEFERRED_DESKTOP_INTERACTIVE_POST_LOAD_DELAY = Duration.millis(1_200);
-const DEFERRED_DESKTOP_SERVICES_POST_LOAD_DELAY = Duration.millis(700);
 const BOOT_PRIMARY_SHELL_CACHE_REFRESH_DELAY = Duration.seconds(3);
-const POST_BOOT_MAIN_HEAP_COMPACT_DELAY_MS = 5_100;
-const POST_BOOT_MAIN_HEAP_COMPACT_DEV_DELAY_MS = 8_100;
-const POST_BOOT_MAIN_HEAP_COMPACT_FALLBACK_DELAY_MS = 10_000;
 
 function isLiveBrowserWindow(window: unknown): window is Electron.BrowserWindow {
   return (
@@ -303,13 +298,17 @@ const prepareDesktopRendererSurface = Effect.fn("desktop.prepareRendererSurface"
 ) {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const electronProtocol = yield* ElectronProtocol.ElectronProtocol;
+  const frontend = yield* DesktopCustomFrontend.DesktopCustomFrontend;
   const legacyLocalStorage = yield* DesktopLegacyLocalStorage.DesktopLegacyLocalStorage;
+  const updates = yield* DesktopUpdates.DesktopUpdates;
   yield* logBootstrapInfo("bootstrap start");
-  // Before any window: protocol, IPC handlers, and legacy storage must all be ready.
+  // Before any window: protocol, custom frontend resolution, IPC handlers, updates capability,
+  // and legacy storage must all be ready.
   yield* Effect.all(
     [
       Effect.gen(function* () {
         yield* electronProtocol.registerDesktopProtocol({
+          custom: frontend.current,
           scheme: ElectronProtocol.getDesktopScheme(environment.isDevelopment),
           ...(environment.isDevelopment
             ? { targetOrigin: Option.getOrThrow(environment.devServerUrl) }
@@ -319,6 +318,12 @@ const prepareDesktopRendererSurface = Effect.fn("desktop.prepareRendererSurface"
         yield* installDesktopIpcHandlers();
         yield* logBootstrapInfo("bootstrap ipc handlers registered");
       }),
+      frontend.start,
+      updates.configure.pipe(
+        Effect.catchCause((cause) =>
+          logStartupError("desktop updates initialization failed", { cause: Cause.pretty(cause) }),
+        ),
+      ),
       legacyLocalStorage.load(userDataPath),
     ],
     { concurrency: "unbounded", discard: true },
@@ -427,17 +432,15 @@ const startDeferredDesktopServices = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const preReadyElectronOptions = yield* DesktopPreReadyPlatform.DesktopPreReadyElectronOptions;
   const linuxUrlHandler = yield* DesktopLinuxUrlHandler.DesktopLinuxUrlHandler;
-  const updates = yield* DesktopUpdates.DesktopUpdates;
   const previewPasskeys = yield* PreviewPasskeys.PreviewPasskeys;
   const snapShot = yield* DesktopSnapShot.DesktopSnapShot;
 
   // Defer non-boot desktop setup to background fibers so it never delays backend spawn or main window creation.
   // Do not query safeStorage.selectedStorageBackend eagerly: on Linux Electron's synchronous C++ call
   // blocks the main thread on D-Bus/libsecret for ~1.7s.
-  yield* updates.configure.pipe(
-    Effect.andThen(DesktopRemoteUpdates.listen),
+  yield* DesktopRemoteUpdates.listen.pipe(
     Effect.catchCause((cause) =>
-      logStartupError("desktop updates initialization failed", { cause: Cause.pretty(cause) }),
+      logStartupError("desktop remote updates listener failed", { cause: Cause.pretty(cause) }),
     ),
     Effect.forkScoped,
   );
@@ -521,12 +524,6 @@ const bootstrap = Effect.fn("desktop.bootstrap")(function* (
     }
     yield* shellEnvironment.releaseStartupRefresh ?? Effect.void;
     yield* startDeferredDesktopServices;
-    yield* Effect.sync(() => {
-      DesktopIdleHeapCompaction.markMainBootSettled();
-      DesktopIdleHeapCompaction.scheduleMainIdleHeapCompaction(
-        POST_BOOT_MAIN_HEAP_COMPACT_FALLBACK_DELAY_MS,
-      );
-    });
     return;
   }
 
@@ -544,11 +541,10 @@ const bootstrap = Effect.fn("desktop.bootstrap")(function* (
   const reconcileWsl = (yield* DesktopWslBackend.DesktopWslBackend).reconcile;
   if (isLiveBrowserWindow(mainWindow)) {
     // Keep native menus, control socket, WSL reconciliation, and non-boot services off
-    // the main thread until the main window finishes its initial load and paints so
-    // t3code:// asset serving and renderer boot IPCs face zero contention.
+    // the main thread until the main window finishes its initial load so t3code:// asset
+    // serving and renderer boot IPCs face zero contention.
     yield* awaitWindowFinishLoad(mainWindow).pipe(
       Effect.timeoutOption(DEFERRED_DESKTOP_SERVICES_LOAD_FALLBACK),
-      Effect.andThen(Effect.sleep(DEFERRED_DESKTOP_INTERACTIVE_POST_LOAD_DELAY)),
       Effect.andThen(
         Effect.all(
           [
@@ -567,7 +563,6 @@ const bootstrap = Effect.fn("desktop.bootstrap")(function* (
           { concurrency: "unbounded", discard: true },
         ),
       ),
-      Effect.andThen(Effect.sleep(DEFERRED_DESKTOP_SERVICES_POST_LOAD_DELAY)),
       Effect.andThen(startDeferredDesktopServices),
       Effect.andThen(
         environment.isDevelopment
@@ -583,16 +578,6 @@ const bootstrap = Effect.fn("desktop.bootstrap")(function* (
               Effect.ignoreCause,
             ),
       ),
-      Effect.andThen(
-        Effect.sync(() => {
-          DesktopIdleHeapCompaction.markMainBootSettled();
-          DesktopIdleHeapCompaction.scheduleMainIdleHeapCompaction(
-            environment.isDevelopment
-              ? POST_BOOT_MAIN_HEAP_COMPACT_DEV_DELAY_MS
-              : POST_BOOT_MAIN_HEAP_COMPACT_DELAY_MS,
-          );
-        }),
-      ),
       Effect.forkScoped,
     );
   } else {
@@ -602,12 +587,6 @@ const bootstrap = Effect.fn("desktop.bootstrap")(function* (
     yield* startDeferredDesktopServices;
     yield* Effect.forkScoped(startAppActivation);
     yield* Effect.forkScoped(reconcileWsl);
-    yield* Effect.sync(() => {
-      DesktopIdleHeapCompaction.markMainBootSettled();
-      DesktopIdleHeapCompaction.scheduleMainIdleHeapCompaction(
-        POST_BOOT_MAIN_HEAP_COMPACT_FALLBACK_DELAY_MS,
-      );
-    });
   }
 });
 
@@ -756,7 +735,6 @@ const scopedProgram = Effect.scoped(
               }),
         ),
         Effect.ensuring(rendererHistory.shutdown),
-        Effect.ensuring(Effect.sync(DesktopIdleHeapCompaction.cancelMainIdleHeapCompaction)),
         Effect.ensuring(shutdown.markComplete),
         Effect.withSpan("desktop.app.shutdown"),
       ),

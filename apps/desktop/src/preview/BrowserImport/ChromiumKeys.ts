@@ -10,7 +10,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { resolveLinuxBrowserSecretPath } from "./LinuxBrowserSecret.ts";
+import { LinuxBrowserSecretPath } from "./LinuxBrowserSecret.ts";
 
 const KEY_SALT = "saltysalt";
 const KEY_LENGTH = 16;
@@ -82,7 +82,7 @@ const readLinuxSecret = Effect.fn("ChromiumKeys.readLinuxSecret")(function* (app
     Effect.gen(function* () {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const environment = yield* HostProcess.Environment;
-      const helper = yield* resolveLinuxBrowserSecretPath;
+      const helper = yield* LinuxBrowserSecretPath;
       if (helper === undefined) {
         return yield* new ChromiumKeyError({ reason: "keychainUnavailable" });
       }

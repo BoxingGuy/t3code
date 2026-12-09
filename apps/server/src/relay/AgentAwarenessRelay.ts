@@ -5,7 +5,6 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2TurnItem,
   type Project,
-  type RuntimeRequestId,
   type ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -18,7 +17,7 @@ import {
 import {
   type SubagentRequestAwareness,
   projectThreadAwarenessV2,
-  subagentAwaitsUser,
+  subagentUserWait,
   turnItemCanChangeUserWait,
 } from "@t3tools/shared/agentAwareness";
 import { turnItemUpdateCanEndBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -317,18 +316,16 @@ function describeThreadShellForAwareness(
 
 interface SubagentRequest {
   readonly topLevelThreadId: ThreadId;
-  readonly requestId: RuntimeRequestId;
+  readonly requestId: string;
 }
 
 interface SubagentAlert {
-  readonly requestId: RuntimeRequestId;
+  readonly requestId: string;
   readonly updatedAt: string;
 }
 
-const waitingApprovalId = (thread: AgentAwarenessThread | null) =>
-  thread !== null && thread.archivedAt === null && subagentAwaitsUser(thread)
-    ? thread.pendingRuntimeRequest?.id
-    : undefined;
+const waitingUser = (thread: AgentAwarenessThread | null) =>
+  thread !== null && thread.archivedAt === null ? subagentUserWait(thread) : null;
 
 function resolveAgentAwarenessRelayPublishSnapshot(input: {
   readonly environmentId: EnvironmentId;
@@ -410,7 +407,7 @@ export function resolveAgentAwarenessRelayActiveThreadIds(input: {
   return input.threads
     .filter((thread) => {
       // Publishing a waiting subagent republishes its top-level thread.
-      if (subagentAwaitsUser(thread)) return true;
+      if (subagentUserWait(thread) !== null) return true;
       const project = projectById.get(thread.projectId);
       if (!project) {
         return false;
@@ -457,11 +454,14 @@ export const make = Effect.gen(function* () {
       );
 
   const readRelayConfig = Effect.gen(function* () {
-    const [url, issuer, environmentCredential] = yield* Effect.all([
-      readSecretString(RELAY_URL_SECRET),
-      readSecretString(RELAY_ISSUER_SECRET),
-      readSecretString(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
-    ]);
+    const [url, issuer, environmentCredential] = yield* Effect.all(
+      [
+        readSecretString(RELAY_URL_SECRET),
+        readSecretString(RELAY_ISSUER_SECRET),
+        readSecretString(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
+      ],
+      { concurrency: "unbounded" },
+    );
     return url && environmentCredential
       ? { url, issuer: issuer ?? url, environmentCredential }
       : null;
@@ -796,7 +796,7 @@ export const make = Effect.gen(function* () {
     threadId: ThreadId,
     threadShell: AgentAwarenessThread | null,
   ) {
-    const requestId = waitingApprovalId(threadShell);
+    const requestId = waitingUser(threadShell)?.id;
     const previous = subagentRequests.get(threadId);
     // An unchanged wait still republishes its parent: a relink catch-up reaches it only here.
     if (threadShell === null || requestId === undefined) {
@@ -819,18 +819,19 @@ export const make = Effect.gen(function* () {
     for (const [childId, entry] of subagentRequests) {
       if (entry.topLevelThreadId !== topLevelThreadId) continue;
       const child = yield* readAwarenessThread(childId);
-      const requestId = waitingApprovalId(child);
-      if (child === null || requestId === undefined) {
+      const wait = waitingUser(child);
+      if (child === null || wait === null) {
         subagentRequests.delete(childId);
         continue;
       }
-      if (requestId !== entry.requestId) subagentRequests.set(childId, { ...entry, requestId });
+      if (wait.id !== entry.requestId)
+        subagentRequests.set(childId, { ...entry, requestId: wait.id });
       // The newest wait is the one to announce.
       if (pending === null || DateTime.isGreaterThan(child.updatedAt, pending.updatedAt)) {
         pending = {
-          requestId,
+          requestId: wait.id,
           updatedAt: child.updatedAt,
-          waitsForInput: child.pendingRuntimeRequest?.kind === "user_input",
+          waitsForInput: wait.waitsForInput,
         };
       }
     }
@@ -961,13 +962,14 @@ export const make = Effect.gen(function* () {
     return "published" as const;
   });
 
-  // Unlinked environments back off 60 s -> 5 min (in-process links wake via requestCatchUp).
-  // Linked environments keep the 5 s retry for out-of-process `t3 connect publish`.
-  // Untraced because an unlinked environment can retry for the lifetime of the process.
+  // Many environments never link, so while unlinked the retry backs off from 5
+  // s to 60 s. A linked environment keeps the 5 s retry, because `t3 connect
+  // publish` can turn publishing on from another process. Keep this untraced:
+  // an unlinked environment can retry for the lifetime of the process.
   const publishActiveThreadsWhenConfigured = Effect.fnUntraced(function* (
     logEnabledWhenReady: boolean,
   ) {
-    let unlinkedRetryDelayMs = 60_000;
+    let unlinkedRetryDelayMs = 5_000;
     while (true) {
       const result = yield* publishActiveThreadsUnsafe.pipe(
         Effect.orElseSucceed(() => "failed" as const),
@@ -980,15 +982,14 @@ export const make = Effect.gen(function* () {
           });
         }
         logEnabledWhenReady = false;
-        unlinkedRetryDelayMs = 60_000;
+        unlinkedRetryDelayMs = 5_000;
         yield* Queue.take(catchUpRequests);
         continue;
       }
-      const backoffEligible = result === "unlinked" || result === "disabled";
-      const retryDelayMs = backoffEligible ? unlinkedRetryDelayMs : 5_000;
+      const retryDelayMs = result === "unlinked" ? unlinkedRetryDelayMs : 5_000;
       yield* Effect.race(Effect.sleep(retryDelayMs), Queue.take(catchUpRequests));
-      if (backoffEligible) {
-        unlinkedRetryDelayMs = Math.min(unlinkedRetryDelayMs * 2, 5 * 60_000);
+      if (result === "unlinked") {
+        unlinkedRetryDelayMs = Math.min(unlinkedRetryDelayMs * 2, 60_000);
       }
     }
   });

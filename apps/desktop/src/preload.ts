@@ -15,6 +15,8 @@ import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 import * as IpcChannels from "./ipc/channels.ts";
 import { mergeLegacyLocalStorage } from "./legacyLocalStorageMerge.ts";
 
+declare const __T3CODE_BUILD_CONNECT_CONFIG__: NonNullable<DesktopBridge["connectConfig"]> | null;
+
 const SNAP_SHOT_EVENT_TYPES = new Set([
   "requested",
   "started",
@@ -51,35 +53,18 @@ interface PreloadBootPayload {
   readonly bootPrimaryShellSeedJson?: string;
 }
 
-const PRELOAD_BOOT_ARGUMENT_PREFIX = "--t3code-preload-boot=";
+// Fetch one-shot startup metadata over trusted main-frame sync IPC instead of process.argv so
+// workspace paths, project names, and client settings are never exposed in OS command lines, and
+// Cmd+R reloads or crash recoveries cleanly receive null.
 const preloadBoot: PreloadBootPayload | null = (() => {
   try {
-    const arg = process.argv.find((entry) => entry.startsWith(PRELOAD_BOOT_ARGUMENT_PREFIX));
-    if (!arg) return null;
-    const parsed: unknown = JSON.parse(arg.slice(PRELOAD_BOOT_ARGUMENT_PREFIX.length));
-    return typeof parsed === "object" && parsed !== null ? (parsed as PreloadBootPayload) : null;
+    const payload: unknown = ipcRenderer.sendSync(IpcChannels.TAKE_PRELOAD_BOOT_CHANNEL);
+    return typeof payload === "object" && payload !== null ? (payload as PreloadBootPayload) : null;
   } catch {
     return null;
   }
 })();
-
-// Electron freezes `additionalArguments` for the lifetime of a BrowserWindow, so mutable boot
-// snapshots must be consumed only on the first document load of that window (not Cmd+R reloads
-// or `render-process-gone` crash recoveries).
-const PRELOAD_BOOT_CONSUMED_STORAGE_KEY = "t3code:preload-boot-id-v1";
-const isInitialWindowBoot = (() => {
-  const bootId = typeof preloadBoot?.bootId === "string" ? preloadBoot.bootId : null;
-  if (bootId === null) return false;
-  try {
-    if (window.localStorage.getItem(PRELOAD_BOOT_CONSUMED_STORAGE_KEY) === bootId) {
-      return false;
-    }
-    window.localStorage.setItem(PRELOAD_BOOT_CONSUMED_STORAGE_KEY, bootId);
-    return true;
-  } catch {
-    return false;
-  }
-})();
+const isInitialWindowBoot = preloadBoot !== null;
 
 // Runs before any app script reads localStorage. See DesktopLegacyLocalStorage.
 if (!isInitialWindowBoot || preloadBoot?.hasLegacyLocalStorage !== false) {
@@ -289,7 +274,6 @@ window.addEventListener("languagechange", () => {
   cachedPreferredSystemLanguages = undefined;
 });
 
-const RENDERER_IDLE_COMPACT_EVENT = "t3:renderer-idle-compact";
 const DESKTOP_TOPOLOGY_CHANGED_EVENT = "t3:desktop-topology-changed";
 const invalidateCachedLocalEnvironmentBootstraps = () => {
   cachedLocalEnvironmentBootstraps = undefined;
@@ -299,16 +283,11 @@ ipcRenderer.on(IpcChannels.LOCAL_ENVIRONMENT_TOPOLOGY_CHANGED_CHANNEL, () => {
   invalidateCachedLocalEnvironmentBootstraps();
   window.dispatchEvent(new Event(DESKTOP_TOPOLOGY_CHANGED_EVENT));
 });
-window.addEventListener(RENDERER_IDLE_COMPACT_EVENT, () => {
-  try {
-    webFrame.clearCache();
-  } catch {
-    // Ignore environments where Blink memory cache clearing is unavailable.
-  }
-  ipcRenderer.send(IpcChannels.DESKTOP_IDLE_COMPACT_CHANNEL);
-});
 
 contextBridge.exposeInMainWorld("desktopBridge", {
+  connectConfig: __T3CODE_BUILD_CONNECT_CONFIG__,
+  isCustomFrontend: () => ipcRenderer.sendSync(IpcChannels.IS_CUSTOM_FRONTEND_CHANNEL) === true,
+  restoreBundledFrontend: () => ipcRenderer.invoke(IpcChannels.RESTORE_BUNDLED_FRONTEND_CHANNEL),
   getDatabaseMigrationProgress: () =>
     ipcRenderer.invoke(IpcChannels.GET_DATABASE_MIGRATION_PROGRESS_CHANNEL),
   getAppBranding: () => {
@@ -352,6 +331,8 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     return () => ipcRenderer.removeListener(IpcChannels.TRACKPAD_SCROLL_END_CHANNEL, handler);
   },
   revealWindow: () => ipcRenderer.invoke(IpcChannels.REVEAL_WINDOW_CHANNEL),
+  allowThreadPopout: (name) => ipcRenderer.invoke(IpcChannels.ALLOW_THREAD_POPOUT_CHANNEL, name),
+  revealThreadPopout: (name) => ipcRenderer.invoke(IpcChannels.REVEAL_THREAD_POPOUT_CHANNEL, name),
   getPrimaryPasteEnabled: () => primaryPasteEnabled,
   getSystemLocale: () => {
     if (cachedSystemLocale === undefined) {

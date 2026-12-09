@@ -39,10 +39,7 @@ import {
 } from "./WorkflowForge.ts";
 import { subjectSet } from "./runReferences.ts";
 import * as WorkflowStore from "./WorkflowStore.ts";
-import { engineTag, text } from "./workflowText.ts";
 import { withoutRoutineSpans } from "@t3tools/shared/observability";
-
-export { engineTag, text };
 
 /** A step that could not be completed. Its run is paused until someone resumes it. */
 export class StepFailed extends Schema.TaggedError<StepFailed>()("StepFailed", {
@@ -124,6 +121,27 @@ export const claim = (name: string, internal = false) =>
     run.names.add(name);
     return Effect.succeed(run);
   });
+
+/** An error as one line for a person, with what caused it when the error only wraps something. */
+export const text = (error: unknown): string => {
+  if (typeof error === "string") return WorkflowStore.detailCut(error);
+  if (typeof error !== "object" || error === null) return String(error);
+  // Also an error that came back from the journal, which is its fields and no longer an Error.
+  const fields = error as {
+    readonly message?: unknown;
+    readonly reason?: unknown;
+    cause?: unknown;
+  };
+  const message =
+    typeof fields.message === "string" && fields.message !== ""
+      ? fields.message
+      : typeof fields.reason === "string"
+        ? fields.reason
+        : "Unknown error";
+  return WorkflowStore.detailCut(
+    fields.cause === undefined ? message : `${message}: ${text(fields.cause)}`,
+  );
+};
 
 // What a workflow without `returns` returns: any JSON value, or nothing.
 const ANY_JSON = Schema.UndefinedOr(Schema.Json);
@@ -1015,6 +1033,15 @@ export const workflow = <P, PI, A = void, AI = void, EndError = never>(
     "concurrency",
     "onEnd",
   ]);
+  // Checked here, as a codec that is missing fails the whole engine, not just this file.
+  if (!Schema.isSchema(options.payload)) {
+    throw new Error(
+      `workflow("${name}") needs a \`payload\` schema, as in { payload: Schema.Struct({}) }.`,
+    );
+  }
+  if (options.returns !== undefined && !Schema.isSchema(options.returns)) {
+    throw new Error(`workflow("${name}")'s \`returns\` must be a schema.`);
+  }
   if (options.concurrency !== undefined) {
     checkLimit(`workflow("${name}")'s concurrency`, options.concurrency);
   }
@@ -1048,6 +1075,9 @@ const definitionOf = <P, PI, A, AI, EndError>(
       : (payload, end) => options.onEnd!(payload, end).pipe(Effect.asVoid, Effect.mapError(text)),
   body,
 });
+
+export const engineTag = (definition: Pick<WorkflowDefinition, "name" | "version">) =>
+  `${definition.name}@${definition.version}`;
 
 const Outcome = Schema.Struct({
   outcome: Schema.Literals(["completed", "stopped", "skipped"]),

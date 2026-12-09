@@ -21,7 +21,6 @@ import * as Layer from "effect/Layer";
 import * as References from "effect/References";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
-import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -1375,48 +1374,32 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         }),
       { concurrency: STOP_CONCURRENCY },
     );
-    const closeAgentSteps = idleBeforeStops && !link.inFlight.busy(runId);
-    yield* store.stepsCancelled(runId, END_STEP, stopped, closeAgentSteps);
-    return !closeAgentSteps || stopped.length < threads.length;
+    yield* store.stepsCancelled(
+      runId,
+      END_STEP,
+      stopped,
+      idleBeforeStops && !link.inFlight.busy(runId),
+    );
   });
 
   // Initial cancellation and retry sweeps must not both stop the same turn.
   const cancelling = new Set<string>();
   const recovery = yield* Semaphore.make(1);
-  const recoverCancelsWake = yield* Queue.sliding<void>(1);
-  let recoverCancelsImmediate = false;
-  const wakeRecoverCancels = (immediate: boolean) => {
-    if (immediate) recoverCancelsImmediate = true;
-    Queue.offerUnsafe(recoverCancelsWake, undefined);
-  };
-  const resetRecoverImmediate = () => {
-    recoverCancelsImmediate = false;
-  };
-  const consumeRecoverImmediate = (): boolean => {
-    const immediate = recoverCancelsImmediate;
-    recoverCancelsImmediate = false;
-    return immediate;
-  };
-  const recoverCancelsOnce = recovery.withPermit(
-    Effect.gen(function* () {
-      const rows = yield* store.cancelsCutShort(END_STEP);
-      if (rows.length === 0) return false;
-      const results = yield* Effect.forEach(
+  const recoverCancels = recovery.withPermit(
+    Effect.flatMap(store.cancelsCutShort(END_STEP), (rows) =>
+      Effect.forEach(
         rows,
         (row) =>
           Effect.gen(function* () {
-            if (row.ended_at === null) return false;
-            if (cancelling.has(row.run_id)) return true;
+            if (row.ended_at === null || cancelling.has(row.run_id)) return;
             const engine = byTag.get(row.engine_tag);
             if (engine !== undefined) yield* withEngine(engine.interrupt(row.run_id));
-            return yield* stopSteps(row.run_id);
+            yield* stopSteps(row.run_id);
           }),
-        { concurrency: STOP_CONCURRENCY },
-      );
-      return results.some(Boolean) || (yield* store.cancelsCutShort(END_STEP)).length > 0;
-    }),
+        { discard: true, concurrency: STOP_CONCURRENCY },
+      ),
+    ),
   );
-  const recoverCancels = Effect.asVoid(recoverCancelsOnce);
   const cancelRun = Effect.fn("WorkflowEngine.cancelRun")(function* (
     row: WorkflowStore.RunRow,
     reason: string | undefined,
@@ -1426,7 +1409,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     if (row.ended_at !== null || cancelling.has(runId)) return;
     const engine = byTag.get(row.engine_tag);
     cancelling.add(runId);
-    let needsRecovery = false;
     const cancelled = yield* Effect.gen(function* () {
       const handedOver = handingOver.get(runId);
       if (handedOver !== undefined) yield* Deferred.await(handedOver);
@@ -1435,29 +1417,16 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       // midway: the engine would go on with a cancelled run, or its parent wait forever.
       const endedNow = yield* Effect.uninterruptible(
         Effect.gen(function* () {
-          needsRecovery = true;
-          if (!(yield* store.runEnded(runId, "cancelled", reason ?? null, null))) {
-            needsRecovery = false;
-            return false;
-          }
+          if (!(yield* store.runEnded(runId, "cancelled", reason ?? null, null))) return false;
           if (engine !== undefined) yield* withEngine(engine.interrupt(runId));
           yield* ended(runId);
           yield* placesFreed;
           return true;
         }),
       );
-      if (endedNow && stopNow) {
-        needsRecovery = yield* stopSteps(runId);
-      }
+      if (endedNow && stopNow) yield* stopSteps(runId);
       return endedNow;
-    }).pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          cancelling.delete(runId);
-          if (needsRecovery) wakeRecoverCancels(!stopNow);
-        }),
-      ),
-    );
+    }).pipe(Effect.ensuring(Effect.sync(() => cancelling.delete(runId))));
     if (!cancelled || !stopNow) return;
     // What this run invoked was part of it.
     yield* Effect.forEach(
@@ -1485,32 +1454,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     );
   // Definition-dependent work needs loaded workflows. Pending stops only need the store.
   if (registered.length > 0) yield* repeatSweep(sweep, SWEEP_EVERY);
-  // Run stop recovery once on startup and retry every STOP_RETRY_EVERY while
-  // cancelled runs still have unstopped steps; otherwise park when idle.
-  yield* Effect.gen(function* () {
-    let runImmediately = true;
-    while (true) {
-      if (!runImmediately) {
-        yield* Effect.sleep(STOP_RETRY_EVERY);
-      }
-      resetRecoverImmediate();
-      const hadPending = yield* recoverCancelsOnce.pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("Workflow sweep failed", cause).pipe(Effect.as(true)),
-        ),
-      );
-      if (consumeRecoverImmediate()) {
-        runImmediately = true;
-        continue;
-      }
-      if (hadPending) {
-        runImmediately = false;
-        continue;
-      }
-      yield* Queue.take(recoverCancelsWake);
-      runImmediately = consumeRecoverImmediate();
-    }
-  }).pipe(Effect.forkScoped);
+  yield* repeatSweep(recoverCancels, STOP_RETRY_EVERY);
 
   // Steps were registered before this engine existed; now they can reach it.
   link.current = {
@@ -1537,6 +1481,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     cancel: (runId, reason) => cancel(runId, reason),
     withdraw,
     list: Effect.fn("WorkflowEngine.list")(function* (filter) {
+      if (filter.before !== undefined && (yield* store.run(filter.before)) === undefined) {
+        return yield* Effect.die(new Error(`runs' \`before\` names no run: ${filter.before}.`));
+      }
       return (yield* store.runsWhere(filter)).map((row) => ({
         id: row.run_id,
         workflow: row.workflow,
@@ -1597,6 +1544,24 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       };
     }),
     list: Effect.fn("Workflows.list")(function* (filter) {
+      if (filter?.before !== undefined || filter?.limit !== undefined) {
+        if (filter.before !== undefined && (yield* store.run(filter.before)) === undefined) {
+          return yield* new WorkflowInputError({
+            problem: `No run ${filter.before} to list after.`,
+          });
+        }
+        // One ordered list, so a page ends where the next begins. As in `t3 workflow list`, a
+        // skipped run no other run invoked is listed only when asked for by status.
+        const rows = yield* store.runsWhere({
+          status: filter.status,
+          tag: filter.tag,
+          subject: filter.subject,
+          before: filter.before,
+          limit: filter.limit,
+          skippedTopLevel: filter.status === undefined ? false : undefined,
+        });
+        return rows.map(toRun);
+      }
       if (filter?.tag === undefined && filter?.subject === undefined)
         return (yield* store.runs(filter?.status)).map(toRun);
       const where = { status: filter.status, tag: filter.tag, subject: filter.subject };

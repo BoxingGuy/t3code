@@ -1,5 +1,11 @@
 import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId, RunId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  RunId,
+  ScopedThreadRef,
+  ThreadId,
+  WorktreeSetupSnapshot,
+} from "@t3tools/contracts";
 import { workspacePreparationRetryRunIds } from "@t3tools/client-runtime/state/turn-item-presentation";
 import { useState } from "react";
 import { useStableCallback } from "../../hooks/useStableCallback";
@@ -20,7 +26,6 @@ import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setu
 
 // Share in-flight preparation retries across ChatView instances.
 const retryingWorkspacePreparationRunIds = new Set<RunId>();
-const EMPTY_RETRYABLE_RUN_IDS: ReadonlySet<RunId> = new Set();
 
 export function useWorktreeSetup(input: {
   readonly routeThreadRef: ScopedThreadRef;
@@ -58,25 +63,9 @@ export function useWorktreeSetup(input: {
     readonly ownerKey: string;
   } | null>(null);
   // Retain the dropped snapshot until settled activity reaches the projection.
-  const [heldEntry, setHeldEntry] = useState<{
-    readonly environmentId: EnvironmentId;
-    readonly threadId: ThreadId;
-    readonly value: HeldWorktreeSetup;
-  } | null>(null);
-  const startedMatchesOwner = startedSetup !== null && startedSetup.ownerKey === ownerKey;
-  if (startedSetup !== null && !startedMatchesOwner) {
-    setStartedSetup(null);
-  }
-  const heldMatchesRoute =
-    heldEntry !== null &&
-    heldEntry.environmentId === routeThreadRef.environmentId &&
-    heldEntry.threadId === routeThreadRef.threadId;
-  if (heldEntry !== null && !heldMatchesRoute) {
-    setHeldEntry(null);
-  }
-  const held = heldMatchesRoute ? heldEntry.value : null;
+  const [held, setHeld] = useState<HeldWorktreeSetup | null>(null);
   const heldSnapshot = held?.snapshot ?? null;
-  const started = startedMatchesOwner;
+  const started = startedSetup !== null && startedSetup.ownerKey === ownerKey;
   const target = started ? startedSetup : routeThreadRef;
   const runPreparing = activityRun?.status === "preparing";
   const retryableRunIdsKey = [
@@ -101,25 +90,25 @@ export function useWorktreeSetup(input: {
       : null,
   );
   const latestSnapshot = snapshotQuery.isSuccess ? snapshotQuery.data : undefined;
-  const nextHeld =
-    latestSnapshot !== undefined ? holdWorktreeSetupSnapshot(held, latestSnapshot) : held;
-  if (nextHeld !== held) {
-    setHeldEntry(
-      nextHeld === null
-        ? null
-        : {
-            environmentId: routeThreadRef.environmentId,
-            threadId: routeThreadRef.threadId,
-            value: nextHeld,
-          },
-    );
+  const [heldFor, setHeldFor] = useState<{
+    readonly routeThreadRef: ScopedThreadRef;
+    readonly latestSnapshot: WorktreeSetupSnapshot | null | undefined;
+  }>({ routeThreadRef, latestSnapshot: undefined });
+  if (heldFor.routeThreadRef !== routeThreadRef || heldFor.latestSnapshot !== latestSnapshot) {
+    const routeChanged = heldFor.routeThreadRef !== routeThreadRef;
+    setHeldFor({ routeThreadRef, latestSnapshot });
+    if (routeChanged) {
+      setHeld(null);
+    } else if (latestSnapshot !== undefined) {
+      setHeld((current) => holdWorktreeSetupSnapshot(current, latestSnapshot));
+    }
   }
   const { snapshot: liveSnapshot, isPreparingWorktree } = resolveWorktreeSetupProgress({
     threadId: target.threadId,
     localPreparing,
     runStatus: activityRun?.status,
     latest: latestSnapshot,
-    held: nextHeld?.snapshot ?? null,
+    held: heldSnapshot,
   });
   const worktreeSetup = resolveVisibleWorktreeSetup({
     live: liveSnapshot,
@@ -133,6 +122,17 @@ export function useWorktreeSetup(input: {
     (worktreeSetup !== null
       ? worktreeSetup.phase === "running" && !worktreeSetupAgentStarted(worktreeSetup)
       : isPreparingWorktree);
+
+  const [retryableRunIds, setRetryableRunIds] = useState({
+    key: retryableRunIdsKey,
+    ids: new Set(retryableRunIdsKey === "" ? [] : (retryableRunIdsKey.split("\n") as RunId[])),
+  });
+  if (retryableRunIds.key !== retryableRunIdsKey) {
+    setRetryableRunIds({
+      key: retryableRunIdsKey,
+      ids: new Set(retryableRunIdsKey === "" ? [] : (retryableRunIdsKey.split("\n") as RunId[])),
+    });
+  }
 
   const begin = useStableCallback(
     (thread: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId } | null) =>
@@ -154,10 +154,6 @@ export function useWorktreeSetup(input: {
       input: { threadId: threadRef.threadId, runId },
     }).finally(() => retryingWorkspacePreparationRunIds.delete(runId));
   });
-  const retryableRunIds: ReadonlySet<RunId> =
-    retryableRunIdsKey === ""
-      ? EMPTY_RETRYABLE_RUN_IDS
-      : new Set(retryableRunIdsKey.split("\n") as RunId[]);
   // Failed bootstrap deletes threads and terminals; expose terminals only for active threads.
   const setupThreadRef =
     worktreeSetup && threadRef && worktreeSetup.threadId === threadRef.threadId ? threadRef : null;
@@ -172,7 +168,7 @@ export function useWorktreeSetup(input: {
     worktreeSetup,
     isPreparingWorktree,
     blocksSend,
-    retryableRunIds,
+    retryableRunIds: retryableRunIds.ids,
     begin,
     cancel,
     retryPreparation,

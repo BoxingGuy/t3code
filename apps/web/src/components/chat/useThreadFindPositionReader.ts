@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from "react";
+import { useLayoutEffect } from "react";
 import type { RunId } from "@t3tools/contracts";
 import type { ToolCallVisibility } from "@t3tools/contracts/settings";
 import type { TimelineEntry } from "../../session-logic";
@@ -39,62 +39,35 @@ export function useThreadFindPositionReader({
   readonly rows: MessagesTimelineRow[];
   readonly contentInsetEndAdjustment: number;
 }) {
-  const latestRef = useRef({
-    findFoldRunIds,
-    timelineEntries,
-    latestRun,
-    runningRunId,
-    isWorking,
-    runlessWorkActive,
-    toolCallVisibility,
-    rows,
-    contentInsetEndAdjustment,
-  });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the latest timeline data to a ref read lazily when find opens
-  useLayoutEffect(() => {
-    latestRef.current = {
-      findFoldRunIds,
-      timelineEntries,
-      latestRun,
-      runningRunId,
-      isWorking,
-      runlessWorkActive,
-      toolCallVisibility,
-      rows,
-      contentInsetEndAdjustment,
-    };
-  });
-
   // Layout effect so a find opened right after a thread switch reads this viewport.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- attaches the timeline viewport's position reader to the thread find registry
   useLayoutEffect(() => {
     if (!timelineViewportElement) return;
     const read: ThreadFindPositionReader = (query) => {
-      const current = latestRef.current;
       const foldRunIds =
-        current.findFoldRunIds ??
+        findFoldRunIds ??
         timelineTurnFoldRunIdsByEntryId({
-          timelineEntries: current.timelineEntries,
-          latestRun: current.latestRun,
-          runningRunId: current.runningRunId,
-          isWorking: current.isWorking,
-          runlessWorkActive: current.runlessWorkActive,
-          toolCallVisibility: current.toolCallVisibility,
+          timelineEntries,
+          latestRun,
+          runningRunId,
+          isWorking,
+          runlessWorkActive,
+          toolCallVisibility,
         });
-      const entryById = new Map(current.timelineEntries.map((entry) => [entry.id, entry]));
+      const entryById = new Map(timelineEntries.map((entry) => [entry.id, entry]));
       return readThreadFindPosition(
         timelineViewportElement,
         query,
         (rowId) => {
-          const rowIndex = current.rows.findIndex((row) => row.id === rowId);
-          for (const row of current.rows.slice(Math.max(0, rowIndex))) {
+          const rowIndex = rows.findIndex((row) => row.id === rowId);
+          for (const row of rows.slice(Math.max(0, rowIndex))) {
             if (row.kind !== "turn-fold" && row.kind !== "attempt-fold") {
               const entry = entryById.get(row.kind === "assistant-meta" ? row.message.id : row.id);
               if (entry && (entry.kind === "message" || entry.kind === "proposed-plan"))
                 return entry.id;
               continue;
             }
-            const entry = current.timelineEntries.find((entry) => {
+            const entry = timelineEntries.find((entry) => {
               const runId =
                 row.kind === "turn-fold"
                   ? foldRunIds.get(entry.id)
@@ -114,9 +87,22 @@ export function useThreadFindPositionReader({
           }
           return undefined;
         },
-        current.contentInsetEndAdjustment,
+        contentInsetEndAdjustment,
       );
     };
     return attachThreadFindTimeline({ threadKey, readPosition: read, navigate });
-  }, [navigate, threadKey, timelineViewportElement]);
+  }, [
+    contentInsetEndAdjustment,
+    findFoldRunIds,
+    isWorking,
+    navigate,
+    threadKey,
+    latestRun,
+    rows,
+    runlessWorkActive,
+    runningRunId,
+    timelineEntries,
+    timelineViewportElement,
+    toolCallVisibility,
+  ]);
 }

@@ -96,7 +96,6 @@ import {
 } from "../composerDraftStore";
 import * as Schema from "effect/Schema";
 import { threadHasStarted } from "../lib/chatThreadActions";
-import { registerRendererPreCompactCleanupListener } from "../lib/rendererIdleHeapCompaction";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentThreadDetails } from "../state/threads";
 import {
@@ -132,7 +131,7 @@ type ThreadProjection = EnvironmentThread["projection"];
 type ThreadStructureRow = ThreadStructure["visibleTurnItems"][number];
 
 export const LAST_INVOKED_SCRIPT_BY_PROJECT_KEY = "t3code:last-invoked-script-by-project";
-export const MAX_HIDDEN_MOUNTED_TERMINAL_THREADS = 2;
+export const MAX_HIDDEN_MOUNTED_TERMINAL_THREADS = 10;
 
 export const ENVIRONMENT_RECONNECT_WARNING_GRACE_MS = 2_000;
 
@@ -379,7 +378,7 @@ export type HeldThreadTimeline<T extends readonly unknown[]> = {
   entries: T;
 };
 
-const MAX_REMEMBERED_THREAD_TIMELINES = 3;
+const MAX_REMEMBERED_THREAD_TIMELINES = 16;
 
 let rememberedThreadTimelines = new Map<string, HeldThreadTimeline<readonly unknown[]>>();
 let rememberedThreadTimelineOrder: string[] = [];
@@ -1522,11 +1521,6 @@ const stabilizedComposerRunsBySource = new WeakMap<
 >();
 const stabilizedComposerRunsBySig = new Map<string, ThreadStructure["runs"]>();
 const MAX_STABILIZED_COMPOSER_RUNS = 3;
-
-registerRendererPreCompactCleanupListener(() => {
-  resetHeldThreadTimeline();
-  stabilizedComposerRunsBySig.clear();
-});
 
 export function stabilizeComposerRuns(runs: ThreadStructure["runs"]): ThreadStructure["runs"] {
   if (runs.length === 0) return runs;

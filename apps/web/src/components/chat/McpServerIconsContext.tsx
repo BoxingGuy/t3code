@@ -6,9 +6,7 @@ import { createContext, type ReactNode, use } from "react";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 
-const EMPTY_MCP_SERVER_ICONS: ReadonlyMap<string, ToolActivityIcon> = new Map();
-const McpServerIconsCtx =
-  createContext<ReadonlyMap<string, ToolActivityIcon>>(EMPTY_MCP_SERVER_ICONS);
+const McpServerIconsCtx = createContext<ReadonlyMap<string, ToolActivityIcon>>(new Map());
 
 /**
  * The environment's MCP server icons, fetched once for a whole transcript. Tool rows carry only
@@ -28,16 +26,12 @@ export function McpServerIconsProvider({
     gatewayOn ? serverEnvironment.mcpServerIcons({ environmentId, input: {} }) : null,
     useMessages(),
   ).data?.icons;
-  const entries = icons ? Object.entries(icons) : null;
-  const byName =
-    entries && entries.length > 0
-      ? new Map(
-          entries.map(([name, logoUrl]) => [
-            name.toLowerCase(),
-            { _tag: "themed-logo" as const, logoUrl },
-          ]),
-        )
-      : EMPTY_MCP_SERVER_ICONS;
+  const byName = new Map(
+    Object.entries(icons ?? {}).map(([name, logoUrl]) => [
+      name.toLowerCase(),
+      { _tag: "themed-logo" as const, logoUrl },
+    ]),
+  );
   return <McpServerIconsCtx value={byName}>{children}</McpServerIconsCtx>;
 }
 

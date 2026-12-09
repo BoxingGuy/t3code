@@ -1,11 +1,7 @@
-import { isElectron } from "../../env";
-import { useClerkInstance } from "./clerkBridge";
-import { useElectronClerkLoadFailed } from "./DeferredElectronAuth";
+import { useClerk } from "@clerk/react";
 
 export function useClerkLoadFailed() {
-  const clerk = useClerkInstance();
-  const electronLoadFailed = useElectronClerkLoadFailed();
-  return clerk?.status === "error" || (isElectron && electronLoadFailed);
+  return useClerk().status === "error";
 }
 
 export function retryClerkLoad() {

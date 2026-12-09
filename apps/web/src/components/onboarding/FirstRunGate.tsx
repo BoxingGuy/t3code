@@ -7,7 +7,6 @@ import { useEffect, useState } from "react";
 
 import {
   ensureClientSettingsHydrated,
-  readOnboardingCompletedHint,
   useClientSettings,
   useClientSettingsHydrationStatus,
 } from "../../hooks/useSettings";
@@ -24,7 +23,7 @@ import { useAllEnvironmentShellsBootstrapped, useProjects } from "../../state/en
 import { useEnvironments } from "../../state/environments";
 import { environmentProjects } from "../../state/projects";
 import { primaryServerConfigAtom, primaryServerWelcomeAtom } from "../../state/server";
-import { environmentShell, syncBootPrimaryShellSeed } from "../../state/shell";
+import { environmentShell } from "../../state/shell";
 import { environmentThreadShells } from "../../state/threads";
 import { Button } from "../ui/button";
 
@@ -89,14 +88,9 @@ export function FirstRunGate({
   const serverWelcome = useAtomValue(primaryServerWelcomeAtom);
   const primaryShellLive = useAtomValue(primaryShellLiveAtom);
   const workspaceEvidenceLive = useAtomValue(workspaceEvidenceLiveAtom);
-  const [startedOptimistically, setStartedOptimistically] = useState(
-    () => enabled && !hostedStatic && !hydrated && readOnboardingCompletedHint(),
-  );
   const [gateState, setGateState] = useState<FirstRunGateState>(() => ({
     decision:
-      (!enabled && !hostedStatic) ||
-      (hydrated && onboardingCompletedAt !== null) ||
-      (enabled && !hostedStatic && readOnboardingCompletedHint())
+      (!enabled && !hostedStatic) || (hydrated && onboardingCompletedAt !== null)
         ? "app"
         : "pending",
     stalled: false,
@@ -140,28 +134,12 @@ export function FirstRunGate({
       });
 
   if (hydrated) {
-    if (startedOptimistically) {
-      setStartedOptimistically(false);
-      if (onboardingCompletedAt === null && gateState.decision !== nextDecision) {
-        setGateState({ decision: nextDecision, stalled: false });
-      }
-    } else {
-      const transitioned = transitionFirstRunGateState(gateState, {
-        type: "evidence",
-        decision: nextDecision,
-      });
-      if (transitioned !== gateState) setGateState(transitioned);
-    }
+    const transitioned = transitionFirstRunGateState(gateState, {
+      type: "evidence",
+      decision: nextDecision,
+    });
+    if (transitioned !== gateState) setGateState(transitioned);
   }
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- caches primary environment projects for fast warm relaunch before the live shell connects
-  useEffect(() => {
-    if (!primaryShellLive || primaryEnvironmentId === null) return;
-    const primaryProjects = projects
-      .filter((project) => project.environmentId === primaryEnvironmentId)
-      .map(({ environmentId: _environmentId, isScratch: _isScratch, ...shell }) => shell);
-    syncBootPrimaryShellSeed(primaryEnvironmentId, primaryProjects);
-  }, [primaryEnvironmentId, primaryShellLive, projects]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- persists onboarding completion to settings once the gate settles on skipping the wizard
   useEffect(() => {

@@ -5,7 +5,6 @@ import type { ChatCanvasPreview } from "./chatCanvasLayout";
 import {
   resolveChatCanvasModel,
   selectCanvasMeasurements,
-  selectDetailsCardMeasurement,
   type ChatCanvasStore,
 } from "./canvasStore";
 import { selectThreadPanelOpen, useRightPanelStore } from "../../rightPanelStore";
@@ -73,9 +72,7 @@ export function ChatCanvas({
   const detailsCardWidthProbeRef = useRef<HTMLDivElement | null>(null);
   const [timelineElement, registerTimeline] = useState<HTMLElement | null>(null);
   const measurements = useStore(store, (state) => selectCanvasMeasurements(state, rightPanelOpen));
-  const detailsCardMeasurement = useStore(store, (state) =>
-    selectDetailsCardMeasurement(state, threadRef, measurements.detailsCardWidth),
-  );
+  const detailsCardMeasurement = useStore(store, (state) => state.detailsCardMeasurement);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- observes canvas, find bar and timeline resizes and writes the measurements to the canvas store
   useLayoutEffect(() => {
     const element = elementRef.current;

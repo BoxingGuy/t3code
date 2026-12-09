@@ -1,16 +1,13 @@
 import { useGT } from "gt-react";
 import { CodeIcon, WorkflowIcon } from "lucide-react";
-import { lazy, Suspense, use, useState, type ReactNode } from "react";
+import { Suspense, use, useState, type ReactNode } from "react";
 
 import { RenderErrorBoundary } from "../RenderErrorBoundary";
 import { Button } from "../ui/button";
 import { MarkdownCodeBlock } from "./MarkdownCodeBlock";
 import { findRevealRef, MarkdownFindContext } from "./markdownFindContext";
+import { MermaidDiagram } from "./MermaidDiagram";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-
-const LazyMermaidDiagram = lazy(() =>
-  import("./MermaidDiagram").then((module) => ({ default: module.MermaidDiagram })),
-);
 
 export function MarkdownMermaidCodeBlock({
   code,
@@ -71,7 +68,7 @@ export function MarkdownMermaidCodeBlock({
               </pre>
             }
           >
-            <LazyMermaidDiagram source={code} onExpand={onExpand} />
+            <MermaidDiagram source={code} onExpand={onExpand} />
           </Suspense>
           {searching ? (
             <pre ref={sourceRevealRef} hidden aria-hidden>

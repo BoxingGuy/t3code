@@ -518,29 +518,20 @@ export const make = Effect.gen(function* () {
   );
 
   const migrateLegacyCatalog = Effect.gen(function* () {
-    // Check for legacy records before querying Electron safeStorage so fresh or local-only
-    // launches never block the main process on Linux keyring/D-Bus probing.
+    if (!(yield* encryptionAvailable)) {
+      return Option.none<string>();
+    }
     const records = yield* savedEnvironments.getRegistry.pipe(
-      Effect.catch((cause) =>
-        encryptionAvailable.pipe(
-          Effect.flatMap((available) =>
-            available
-              ? Effect.fail(
-                  new DesktopConnectionCatalogStoreMigrationError({
-                    operation: "read-legacy-registry",
-                    catalogPath,
-                    cause,
-                  }),
-                )
-              : Effect.succeed<readonly PersistedSavedEnvironmentRecord[]>([]),
-          ),
-        ),
+      Effect.mapError(
+        (cause) =>
+          new DesktopConnectionCatalogStoreMigrationError({
+            operation: "read-legacy-registry",
+            catalogPath,
+            cause,
+          }),
       ),
     );
     if (records.length === 0) {
-      return Option.none<string>();
-    }
-    if (!(yield* encryptionAvailable)) {
       return Option.none<string>();
     }
     const catalog = yield* migrateSavedEnvironmentRecords(records, savedEnvironments, catalogPath);

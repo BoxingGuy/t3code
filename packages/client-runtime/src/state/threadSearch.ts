@@ -17,12 +17,12 @@ import {
   THREAD_OPEN_DEDUPE_MS,
   type ThreadSearchSubject,
 } from "@t3tools/shared/paletteSearch";
+import { foldLatinDiacritics } from "@t3tools/shared/path";
 import { threadSearchPullRequests } from "@t3tools/shared/threadPullRequests";
 
 import type { EnvironmentThreadShell } from "./models.ts";
 import { getThreadSortTimestamp } from "./threadSort.ts";
 
-const THREAD_OPEN_CACHE_LIMIT = 256;
 // When this client last sent an open per thread, by its own clock: a server
 // timestamp would be off by any clock skew. Reopening the same active thread
 // within THREAD_OPEN_DEDUPE_MS is deduped, while switching to another thread
@@ -34,15 +34,6 @@ const localThreadOpens = new Map<string, number>();
 let localThreadOpensVersion = 0;
 let lastOpenedThreadKey: string | null = null;
 
-function rememberThreadOpen(map: Map<string, number>, key: string, now: number) {
-  map.delete(key);
-  map.set(key, now);
-  if (map.size > THREAD_OPEN_CACHE_LIMIT) {
-    const oldest = map.keys().next();
-    if (oldest.done !== true) map.delete(oldest.value);
-  }
-}
-
 /**
  * Records that this client opened a thread, and says whether to send the open
  * to the server now.
@@ -50,7 +41,7 @@ function rememberThreadOpen(map: Map<string, number>, key: string, now: number) 
 export function claimThreadOpen(environmentId: EnvironmentId, threadId: string, now: number) {
   const key = `${environmentId}:${threadId}`;
   if (now > (localThreadOpens.get(key) ?? Number.NEGATIVE_INFINITY)) {
-    rememberThreadOpen(localThreadOpens, key, now);
+    localThreadOpens.set(key, now);
     localThreadOpensVersion += 1;
   }
   if (
@@ -60,7 +51,7 @@ export function claimThreadOpen(environmentId: EnvironmentId, threadId: string, 
     return false;
   }
   lastOpenedThreadKey = key;
-  rememberThreadOpen(sentThreadOpens, key, now);
+  sentThreadOpens.set(key, now);
   return true;
 }
 
@@ -88,6 +79,20 @@ export interface ThreadSearchResultsState {
     readonly environmentId: EnvironmentId;
     readonly read: OrchestrationV2ThreadFamily;
   }>;
+}
+
+// Locale-free like the server: Turkish casing would turn the folded "I" of "İ" into "ı".
+const foldTitle = (text: string) => foldLatinDiacritics(text).toLowerCase();
+
+/**
+ * Local title filter for pickers that also show server title search results.
+ * Folds accents like the server search, so it keeps the older threads that search returned.
+ */
+export function threadTitleMatchesQuery(title: string, query: string): boolean {
+  const trimmed = query.trim();
+  // An exact query ("fix sidebar") matches its words as typed, without its quotes.
+  const needle = foldSearchQuery(trimmed).startsWith('"') ? trimmed.slice(1, -1).trim() : trimmed;
+  return foldTitle(title).includes(foldTitle(needle));
 }
 
 /**

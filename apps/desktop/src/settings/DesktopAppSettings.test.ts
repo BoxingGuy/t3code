@@ -29,7 +29,6 @@ const DesktopSettingsPatch = Schema.Struct({
   serverExposureMode: Schema.optionalKey(Schema.Literals(["local-only", "network-accessible"])),
   tailscaleServeEnabled: Schema.optionalKey(Schema.Boolean),
   tailscaleServePort: Schema.optionalKey(Schema.Number),
-  theme: Schema.optionalKey(Schema.Literals(["light", "dark", "system"])),
   updateChannel: Schema.optionalKey(Schema.Literals(["latest", "nightly"])),
   updateChannelConfiguredByUser: Schema.optionalKey(Schema.Boolean),
   wslBackendEnabled: Schema.optionalKey(Schema.Boolean),
@@ -114,6 +113,23 @@ describe("DesktopSettings", () => {
           assert.deepEqual(yield* settings.load, before);
         }),
       ),
+  );
+
+  it.effect("restores only the selected frontend and forgets its trust when reset", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        const server = { server: "https://dev.example.ts.net", publicKey: "pinned" };
+        yield* settings.setCustomFrontend(server);
+        yield* settings.setWslBackendEnabled(true);
+        assert.deepEqual((yield* settings.load).customFrontend, server);
+        const folder = { directory: "/path/with spaces" };
+        yield* settings.setCustomFrontend(folder);
+        assert.deepEqual((yield* settings.load).customFrontend, folder);
+        yield* settings.setCustomFrontend(null);
+        assert.isNull((yield* settings.load).customFrontend);
+      }),
+    ),
   );
 
   it.effect("falls back to defaults when the settings file is malformed", () =>
@@ -234,6 +250,7 @@ describe("DesktopSettings", () => {
         });
 
         assert.deepEqual(yield* settings.load, {
+          customFrontend: null,
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: true,
           mainWindowBounds: null,
@@ -241,7 +258,6 @@ describe("DesktopSettings", () => {
           serverExposureMode: "local-only",
           tailscaleServeEnabled: false,
           tailscaleServePort: 443,
-          theme: "system",
           updateChannel: "nightly",
           updateChannelConfiguredByUser: false,
           wslBackendEnabled: false,
@@ -264,6 +280,7 @@ describe("DesktopSettings", () => {
         });
 
         assert.deepEqual(yield* settings.load, {
+          customFrontend: null,
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: true,
           mainWindowBounds: null,
@@ -271,7 +288,6 @@ describe("DesktopSettings", () => {
           serverExposureMode: "local-only",
           tailscaleServeEnabled: false,
           tailscaleServePort: 443,
-          theme: "system",
           updateChannel: "latest",
           updateChannelConfiguredByUser: true,
           wslBackendEnabled: false,

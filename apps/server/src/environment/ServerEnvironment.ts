@@ -27,13 +27,9 @@ import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import * as ServerActivation from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { isSpeechPlatformSupported } from "../speech/platform.ts";
-import {
-  resolveFastServerEnvironmentLabel,
-  resolveFriendlyHostLabelCommand,
-} from "./ServerEnvironmentLabel.ts";
+import { resolveServerEnvironmentLabel } from "./ServerEnvironmentLabel.ts";
 import { detectServerEnvironmentMachineKind } from "./ServerEnvironmentMachine.ts";
 
 export class ServerEnvironmentIdPersistenceError extends Schema.TaggedError<ServerEnvironmentIdPersistenceError>()(
@@ -203,10 +199,14 @@ export const make = Effect.gen(function* () {
   const hostLibc = hostPlatform === "linux" ? yield* HostProcess.LinuxLibc : undefined;
   const environmentId = yield* identity.getEnvironmentId;
   const cwdBaseName = path.basename(serverConfig.cwd).trim();
-  const initialLabel = yield* resolveFastServerEnvironmentLabel({ cwdBaseName });
-  let currentLabel = initialLabel.label;
-  // Machine probe spawns OS commands on macOS; run it concurrently with startup and join on descriptor reads.
-  const machineFiber = yield* detectServerEnvironmentMachineKind().pipe(Effect.forkScoped);
+  // Host label and machine probes spawn OS commands; run them concurrently with startup and join on descriptor reads.
+  const hostMetadataFiber = yield* Effect.all(
+    {
+      label: resolveServerEnvironmentLabel({ cwdBaseName }),
+      machine: detectServerEnvironmentMachineKind(),
+    },
+    { concurrency: "unbounded" },
+  ).pipe(Effect.forkScoped);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const launcher = yield* resolveServiceLauncherMode();
   const serverSelfUpdate = resolveServerSelfUpdateCapability({
@@ -231,6 +231,7 @@ export const make = Effect.gen(function* () {
       connectionProbe: true,
       attachmentUploads: true,
       accessTokenRenewal: true,
+      sessionKeyPairing: true,
       questionAttachments: true,
       fileAttachments: { maxUploadBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES },
       pullRequests: true,
@@ -306,12 +307,14 @@ export const make = Effect.gen(function* () {
       ...(desktopAppUpdate ? { desktopAppUpdate: true, desktopAppChannelSwitch: true } : {}),
       serverBrowser: true,
       peerLinks: true,
+      threadGroups: true,
       mcpModeLimitHeader: true,
       linkFence: true,
       linkThreadStream: true,
       linkClientPairing: true,
       linkPairingForLink: true,
       threadImport: true,
+      runScopedThreadWait: true,
       mcpApprovalCodes: true,
       peerLinkPairingCodes: true,
       mcpHostedApproval: true,
@@ -327,21 +330,6 @@ export const make = Effect.gen(function* () {
   // so they are read per request. The descriptor is the clients' liveness probe: when file I/O
   // stalls, answer with the last values read and keep one shared read in flight instead of hanging.
   const scope = yield* Effect.scope;
-  if (initialLabel.needsFriendlyProbe) {
-    // Enrich with hostnamectl/scutil after server activation so boot never blocks on D-Bus or subprocesses.
-    yield* ServerActivation.forkParked(
-      resolveFriendlyHostLabelCommand().pipe(
-        Effect.tap((friendlyLabel) =>
-          Effect.sync(() => {
-            if (friendlyLabel !== null) {
-              currentLabel = friendlyLabel;
-            }
-          }),
-        ),
-        Effect.ignore,
-      ),
-    );
-  }
   const readRuntimeFields = Effect.all({
     agentActivityPublishing: readAgentActivityPublishingActive(secrets),
     alwaysOn: readAlwaysOn(secrets),
@@ -390,15 +378,13 @@ export const make = Effect.gen(function* () {
   return ServerEnvironment.of({
     getEnvironmentId: Effect.succeed(environmentId),
     getDescriptor: Effect.gen(function* () {
-      const [machine, { agentActivityPublishing, alwaysOn }, name] = yield* Effect.all(
-        [Fiber.join(machineFiber), runtimeFields, environmentName],
-        {
+      const [{ label: machineLabel, machine }, { agentActivityPublishing, alwaysOn }, name] =
+        yield* Effect.all([Fiber.join(hostMetadataFiber), runtimeFields, environmentName], {
           concurrency: "unbounded",
-        },
-      );
+        });
       return {
         ...baseDescriptor,
-        label: name || currentLabel,
+        label: name || machineLabel,
         platform: {
           os: platformOs(hostPlatform),
           arch: platformArch(hostArchitecture),

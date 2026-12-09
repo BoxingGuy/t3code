@@ -12,7 +12,6 @@ import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
 import { withNewFilesFolded } from "./lib/diffCollapse";
-import { registerRendererPreCompactCleanupListener } from "./lib/rendererIdleHeapCompaction";
 import { resolveStorage } from "./lib/storage";
 
 export interface ToolCallDiffTarget {
@@ -259,21 +258,6 @@ interface DiffPanelSessionStoreState {
   setIgnoreWhitespace: (ignoreWhitespace: boolean) => void;
 }
 
-const MAX_RETAINED_DIFF_PANEL_SCOPES = 4;
-
-function trimRecentScopeRecord<T>(
-  record: Record<string, T>,
-  maxEntries: number,
-): Record<string, T> {
-  const keys = Object.keys(record);
-  if (keys.length <= maxEntries) return record;
-  const retained: Record<string, T> = {};
-  for (const key of keys.slice(-maxEntries)) {
-    retained[key] = record[key]!;
-  }
-  return retained;
-}
-
 // Session-only so folds and the whitespace toggle survive right-panel switches without
 // changing reload defaults.
 export const useDiffPanelSessionStore = create<DiffPanelSessionStoreState>()((set) => ({
@@ -289,12 +273,10 @@ export const useDiffPanelSessionStore = create<DiffPanelSessionStoreState>()((se
       const next = update(current);
       if (next === current) return state;
       const known = state.knownFileKeysByScopeKey[scopeKey] ?? [];
-      const { [scopeKey]: _prevCollapsed, ...restCollapsed } = state.collapsedFileKeysByScopeKey;
-      const { [scopeKey]: _prevKnown, ...restKnown } = state.knownFileKeysByScopeKey;
       return {
-        collapsedFileKeysByScopeKey: { ...restCollapsed, [scopeKey]: next },
+        collapsedFileKeysByScopeKey: { ...state.collapsedFileKeysByScopeKey, [scopeKey]: next },
         knownFileKeysByScopeKey: {
-          ...restKnown,
+          ...state.knownFileKeysByScopeKey,
           [scopeKey]: new Set([...known, ...fileKeys]),
         },
       };
@@ -302,26 +284,6 @@ export const useDiffPanelSessionStore = create<DiffPanelSessionStoreState>()((se
   ignoreWhitespace: null,
   setIgnoreWhitespace: (ignoreWhitespace) => set({ ignoreWhitespace }),
 }));
-
-registerRendererPreCompactCleanupListener(() => {
-  useDiffPanelSessionStore.setState((state) => {
-    const collapsedFileKeysByScopeKey = trimRecentScopeRecord(
-      state.collapsedFileKeysByScopeKey,
-      MAX_RETAINED_DIFF_PANEL_SCOPES,
-    );
-    const knownFileKeysByScopeKey = trimRecentScopeRecord(
-      state.knownFileKeysByScopeKey,
-      MAX_RETAINED_DIFF_PANEL_SCOPES,
-    );
-    if (
-      collapsedFileKeysByScopeKey === state.collapsedFileKeysByScopeKey &&
-      knownFileKeysByScopeKey === state.knownFileKeysByScopeKey
-    ) {
-      return state;
-    }
-    return { collapsedFileKeysByScopeKey, knownFileKeysByScopeKey };
-  });
-});
 
 export function selectThreadDiffPanelSelection(
   byThreadKey: Record<string, DiffPanelSelection>,

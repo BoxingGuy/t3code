@@ -5,7 +5,7 @@ import "@fontsource-variable/inter";
 import "./index.css";
 
 import { trackKeyboardLayout } from "./keyboardLayout";
-import { hasCloudPublicConfig } from "./cloud/publicConfig";
+import { hasCloudPublicConfig, resolveCloudPublicConfig } from "./cloud/publicConfig";
 import { isElectron } from "./env";
 import { startAppServices } from "./appInit";
 import { AppRoot } from "./AppRoot";
@@ -69,23 +69,26 @@ function schedulePostCommitReveal(): void {
   }
 }
 
-const clerkPublishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined;
-
-// Split by runtime to keep Clerk out of local startup and clerk-js out of browser builds.
-// Electron mounts its Clerk shell after first paint via DeferredElectronAuthHost so clerk-js never blocks boot.
-const managedAuthShellModule =
-  !isElectron && clerkPublishableKey && hasCloudPublicConfig()
-    ? import("./components/clerk/BrowserManagedAuthShell")
-    : null;
-
 const stopTrackingKeyboardLayout = trackKeyboardLayout();
 import.meta.hot?.dispose(stopTrackingKeyboardLayout);
 
 const router = startAppServices();
 
+const cloudConfig = resolveCloudPublicConfig();
+const { clerkPublishableKey } = cloudConfig;
+
+const app = <AppRoot router={router} />;
+
+// Split by runtime to keep Clerk out of local startup and clerk-js out of browser builds.
+const managedAuthShellModule = hasCloudPublicConfig(cloudConfig)
+  ? isElectron
+    ? import("./components/clerk/ElectronManagedAuthShell")
+    : import("./components/clerk/BrowserManagedAuthShell")
+  : null;
+
 const initialRouteLoad = router.load();
 if (isElectron) {
-  // Preload the /_chat route chunk while initial route resolution runs.
+  // Preload the /_chat route chunk while Electron's root auth check waits on the local server.
   const chatRoute = router.routesById["/_chat"];
   const { matchedRoutes } = router.getMatchedRoutes(router.state.location.pathname);
   if (matchedRoutes.includes(chatRoute)) {
@@ -93,20 +96,14 @@ if (isElectron) {
   }
 }
 
-const app = <AppRoot router={router} />;
-
 export const startup = Promise.all([
   managedAuthShellModule?.then((module) => module.default) ?? null,
-  initialRouteLoad,
-  // English resolves synchronously without a chunk load; non-English loads in parallel with routes.
-  whenLocaleReady(),
+  // Chained so settings have usually hydrated; English resolves without a chunk load.
+  initialRouteLoad.then(whenLocaleReady),
   waitForFontsReady(BOOT_FONTS_TIMEOUT_MS),
-  router.waitForBootHydration?.() ?? null,
 ])
-  .then(async ([ManagedAuthShell]) => {
+  .then(([ManagedAuthShell]) => {
     // Route chunk failures resolve router.load() and surface later through the error boundary.
-    if (chunkLoadState.reloadScheduled) return;
-    await router.reconcileBootRoute?.();
     if (chunkLoadState.reloadScheduled) return;
     ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
       <React.StrictMode>

@@ -29,8 +29,6 @@ function collapsedRangeRect(range: Range, scroller: HTMLElement): DOMRect | null
   return box && box.height > 0 ? box : null;
 }
 
-const SCROLL_CAPTURE_DEBOUNCE_MS = 150;
-
 /** Native anchoring keeps a paragraph's start fixed, losing the visible line in a long paragraph. */
 export function preserveReadingPosition(
   scroller: HTMLElement,
@@ -41,14 +39,6 @@ export function preserveReadingPosition(
   let width: number | null = null;
   let anchor: { range: Range; top: number; container: Node } | null = null;
   let frame: number | null = null;
-  let captureTimer: number | null = null;
-
-  const cancelScheduledCapture = () => {
-    if (captureTimer !== null) {
-      window.clearTimeout(captureTimer);
-      captureTimer = null;
-    }
-  };
 
   const capture = () => {
     width ??= scroller.clientWidth;
@@ -93,15 +83,6 @@ export function preserveReadingPosition(
       }
     }
   };
-
-  const scheduleCapture = () => {
-    cancelScheduledCapture();
-    captureTimer = window.setTimeout(() => {
-      captureTimer = null;
-      capture();
-    }, SCROLL_CAPTURE_DEBOUNCE_MS);
-  };
-
   const restore = () => {
     // Replacing an anchored node relocates a live Range onto its parent element.
     if (
@@ -116,55 +97,47 @@ export function preserveReadingPosition(
     const delta = rect.top - scroller.getBoundingClientRect().top - anchor.top;
     if (Math.abs(delta) > 0.5) scroller.scrollTop += delta;
   };
-  const stop = observeResize(
-    scroller,
-    () => {
-      const nextWidth = scroller.clientWidth;
-      if (width === null) width = nextWidth;
-      if (nextWidth === width) {
-        scheduleCapture();
-        return;
-      }
-      cancelScheduledCapture();
-      width = nextWidth;
-      restore();
-      if (frame !== null) cancelAnimationFrame(frame);
-      // Virtualized rows can finish measuring in the next frame. Keep the same text anchor then.
-      frame = requestAnimationFrame(() => {
-        restore();
-        frame = null;
-        capture();
-      });
-    },
-    { flush: false },
-  );
-  const onScroll = () => {
-    if (frame !== null) return;
-    // Before the observer's initial report, capture eagerly once so an immediate resize keeps its line.
-    if (width === null) {
+  const stop = observeResize(scroller, () => {
+    const nextWidth = scroller.clientWidth;
+    if (width === null) width = nextWidth;
+    if (nextWidth === width) {
       capture();
       return;
     }
-    scheduleCapture();
-  };
-  scroller.addEventListener("scroll", onScroll, { passive: true });
-  const interrupt = () => {
-    cancelScheduledCapture();
-    if (frame !== null) {
-      cancelAnimationFrame(frame);
+    width = nextWidth;
+    restore();
+    if (frame !== null) cancelAnimationFrame(frame);
+    // Virtualized rows can finish measuring in the next frame. Keep the same text anchor then.
+    frame = requestAnimationFrame(() => {
+      restore();
       frame = null;
-    }
+      capture();
+    });
+  });
+  scroller.addEventListener("scroll", capture, { passive: true });
+  scroller.addEventListener("input", capture);
+  const captureSelection = () => {
+    if (document.activeElement === scroller) capture();
+  };
+  if (scroller.isContentEditable) document.addEventListener("selectionchange", captureSelection);
+  const interrupt = () => {
+    if (frame !== null) cancelAnimationFrame(frame);
     anchor = null;
-    // Scrolling wins over a pending resize correction; capture lazily once scrolling settles.
-    scheduleCapture();
+    // Scrolling wins over a pending resize correction; the next frame captures the reader's new place.
+    frame = requestAnimationFrame(() => {
+      frame = null;
+      width = scroller.clientWidth;
+      capture();
+    });
   };
   scroller.addEventListener("wheel", interrupt, { passive: true });
   scroller.addEventListener("touchmove", interrupt, { passive: true });
   return () => {
     stop();
-    cancelScheduledCapture();
     if (frame !== null) cancelAnimationFrame(frame);
-    scroller.removeEventListener("scroll", onScroll);
+    scroller.removeEventListener("scroll", capture);
+    scroller.removeEventListener("input", capture);
+    document.removeEventListener("selectionchange", captureSelection);
     scroller.removeEventListener("wheel", interrupt);
     scroller.removeEventListener("touchmove", interrupt);
   };

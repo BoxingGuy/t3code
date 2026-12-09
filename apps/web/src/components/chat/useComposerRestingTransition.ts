@@ -1,4 +1,3 @@
-import { useStableCallback } from "~/hooks/useStableCallback";
 import { observeResize } from "~/lib/observeResize";
 import { shouldAnimateComposerRestingTransition } from "../composerFooterLayout";
 import { useEffect, useLayoutEffect, useRef } from "react";
@@ -13,7 +12,6 @@ export function useComposerRestingTransition(
   onOverlayHeightChange: (height: number) => void,
   animationsActive: boolean,
   animationDurationMs: number,
-  enabled = true,
 ) {
   const elementRef = useRef<HTMLDivElement>(null);
   const isCollapsedRef = useRef(isCollapsed);
@@ -55,7 +53,7 @@ export function useComposerRestingTransition(
     overlay?.style.removeProperty("justify-content");
   };
 
-  const clearTransitionStyles = useStableCallback(() => {
+  const clearTransitionStyles = () => {
     const element = elementRef.current;
     const footer = element?.querySelector<HTMLElement>('[data-chat-composer-footer="true"]');
     element?.style.removeProperty("overflow");
@@ -69,14 +67,14 @@ export function useComposerRestingTransition(
     footer?.style.removeProperty("right");
     footer?.style.removeProperty("height");
     clearOverlayPin();
-  });
+  };
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors the collapsed flag into a ref read by ResizeObserver callbacks and running animations
   useLayoutEffect(() => {
     isCollapsedRef.current = isCollapsed;
   });
 
-  const transitionToCurrentGeometry = useStableCallback((stateChanged: boolean) => {
+  const transitionToCurrentGeometry = (stateChanged: boolean) => {
     const element = elementRef.current;
     const surface = element?.querySelector<HTMLElement>('[data-chat-composer-surface="true"]');
     if (!element || !surface) return;
@@ -373,25 +371,13 @@ export function useComposerRestingTransition(
       controlsFromLeft: nextControlsRect === null ? null : nextControlsRect.left - nextRect.left,
       surfaceBottomInset: overlayRect ? overlayRect.bottom - nextRect.bottom : null,
     };
-  });
+  };
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- runs the FLIP animation against committed DOM geometry before paint when the collapsed state changes
   useLayoutEffect(() => {
-    if (!enabled && !isCollapsed && animationRef.current === null) {
-      previousCollapsedRef.current = isCollapsed;
-      return;
-    }
-    const stateChanged = previousCollapsedRef.current !== isCollapsed;
-    if (
-      !isCollapsed &&
-      !stateChanged &&
-      previousHeightRef.current !== null &&
-      animationRef.current === null
-    ) {
-      return;
-    }
     const requestId = transitionLayoutRequestRef.current + 1;
     transitionLayoutRequestRef.current = requestId;
+    const stateChanged = previousCollapsedRef.current !== isCollapsed;
     // A non-Git context strip enters or leaves flow through ChatView state in
     // an earlier layout effect. Let React flush that parent update before the
     // FLIP reads its destination geometry, while still running before paint.
@@ -404,11 +390,10 @@ export function useComposerRestingTransition(
         transitionLayoutRequestRef.current += 1;
       }
     };
-  }, [enabled, isCollapsed, transitionToCurrentGeometry]);
+  }, [isCollapsed, transitionToCurrentGeometry]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- observes composer and body resize to record geometry and retarget a running animation
   useLayoutEffect(() => {
-    if (!enabled) return;
     const element = elementRef.current;
     if (!element) return;
 
@@ -450,7 +435,7 @@ export function useComposerRestingTransition(
             ?.getBoundingClientRect().bottom ?? elementRect.bottom) - elementRect.bottom,
       };
     });
-  }, [enabled, restingControlsRef, transitionToCurrentGeometry]);
+  }, [restingControlsRef, transitionToCurrentGeometry]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears the cleanup timer, cancels Web Animations and strips inline transition styles on unmount
   useEffect(() => {

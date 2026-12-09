@@ -50,11 +50,6 @@ const EMPTY_THREAD_STRUCTURE_TURN_ITEMS: ReadonlyArray<ThreadStructureVisibleTur
   Object.freeze([]);
 const EMPTY_CHECKPOINT_SUMMARIES: ReadonlyArray<ThreadCheckpointSummary> = Object.freeze([]);
 
-const workspaceMutationIdCache = new WeakMap<
-  ReadonlyArray<ThreadStructureVisibleTurnItem>,
-  { readonly checkpointKey: string | null; readonly value: string | null }
->();
-
 /**
  * Changes when the agent may have changed the workspace, so file views and host images refresh.
  * File tools are explicit; commands, MCP or dynamic tools and subagents are included because
@@ -65,10 +60,6 @@ export function deriveWorkspaceMutationId(
   visibleTurnItems: ReadonlyArray<ThreadStructureVisibleTurnItem>,
   latestCheckpointCompletedAt: string | null,
 ) {
-  const cached = workspaceMutationIdCache.get(visibleTurnItems);
-  if (cached !== undefined && cached.checkpointKey === latestCheckpointCompletedAt) {
-    return cached.value;
-  }
   let itemId: string | null = null;
   let unsettledBefore = 0;
   for (let index = visibleTurnItems.length - 1; index >= 0; index -= 1) {
@@ -88,19 +79,12 @@ export function deriveWorkspaceMutationId(
     }
     itemId ??= item.id;
   }
-  const value =
-    itemId === null && latestCheckpointCompletedAt === null
-      ? null
-      : JSON.stringify(
-          unsettledBefore === 0
-            ? [itemId, latestCheckpointCompletedAt]
-            : [itemId, latestCheckpointCompletedAt, unsettledBefore],
-        );
-  workspaceMutationIdCache.set(visibleTurnItems, {
-    checkpointKey: latestCheckpointCompletedAt,
-    value,
-  });
-  return value;
+  if (itemId === null && latestCheckpointCompletedAt === null) return null;
+  return JSON.stringify(
+    unsettledBefore === 0
+      ? [itemId, latestCheckpointCompletedAt]
+      : [itemId, latestCheckpointCompletedAt, unsettledBefore],
+  );
 }
 
 type TurnItem = OrchestrationV2ThreadProjection["turnItems"][number];
@@ -111,159 +95,6 @@ type AppThread = OrchestrationV2ThreadProjection["thread"];
 // structure changes, which the incremental timeline relies on.
 const structureTurnItems = new WeakMap<TurnItem, ThreadStructureTurnItem>();
 const structureVisibleTurnItems = new WeakMap<VisibleTurnItem, ThreadStructureVisibleTurnItem>();
-const structureTurnItemArrays = new WeakMap<
-  OrchestrationV2ThreadProjection["turnItems"],
-  ReadonlyArray<ThreadStructureTurnItem>
->();
-const structureVisibleTurnItemArrays = new WeakMap<
-  OrchestrationV2ThreadProjection["visibleTurnItems"],
-  ReadonlyArray<ThreadStructureVisibleTurnItem>
->();
-const usageLimitNoticeMemo = new WeakMap<ThreadStructure, UsageLimitNoticeRows | null>();
-const resolvedQuestionAnswersMemo = new WeakMap<
-  OrchestrationV2ThreadProjection["runtimeRequests"],
-  boolean
->();
-const hasPendingRuntimeRequestsMemo = new WeakMap<
-  OrchestrationV2ThreadProjection["runtimeRequests"],
-  boolean
->();
-const projectedLiveQuestionRowsMemo = new WeakMap<
-  OrchestrationV2ThreadProjection["visibleTurnItems"],
-  WeakMap<
-    OrchestrationV2ThreadProjection["runtimeRequests"],
-    OrchestrationV2ThreadProjection["visibleTurnItems"]
-  >
->();
-const projectedQuietQuestionRowsMemo = new WeakMap<
-  ReadonlyArray<ThreadStructureVisibleTurnItem>,
-  WeakMap<
-    OrchestrationV2ThreadProjection["runtimeRequests"],
-    ReadonlyArray<ThreadStructureVisibleTurnItem>
-  >
->();
-const activeRunStopRequestedMemo = new WeakMap<ThreadStructure, boolean>();
-const runStopMemo = new WeakMap<
-  OrchestrationV2ThreadProjection["turnItems"],
-  WeakMap<OrchestrationV2ThreadProjection["runs"], RunStopPresentation | null>
->();
-const queuedCountMemo = new WeakMap<
-  OrchestrationV2ThreadProjection["runs"],
-  WeakMap<OrchestrationV2ThreadProjection["messages"], number>
->();
-const turnSubagentsMemo = new WeakMap<
-  OrchestrationV2ThreadProjection["subagents"],
-  WeakMap<OrchestrationV2ThreadProjection["runs"], ThreadTurnSubagents | null>
->();
-const checkpointSummariesMemo = new WeakMap<
-  OrchestrationV2ThreadProjection["messages"],
-  WeakMap<
-    OrchestrationV2ThreadProjection["checkpoints"],
-    WeakMap<
-      OrchestrationV2ThreadProjection["checkpointScopes"],
-      ReadonlyArray<ThreadCheckpointSummary>
-    >
-  >
->();
-interface PendingRequestsMemoEntry {
-  readonly runtimeRequests: OrchestrationV2ThreadProjection["runtimeRequests"];
-  readonly turnItems: OrchestrationV2ThreadProjection["turnItems"];
-  readonly value: PendingThreadRequests;
-}
-const pendingRequestsMemo = new WeakMap<
-  OrchestrationV2ThreadProjection["turnItems"],
-  WeakMap<OrchestrationV2ThreadProjection["runtimeRequests"], PendingRequestsMemoEntry>
->();
-const queueWorkflowMemo = new WeakMap<OrchestrationV2ThreadProjection, ThreadQueueWorkflowState>();
-const EMPTY_PENDING_THREAD_REQUESTS: PendingThreadRequests = Object.freeze({
-  approvals: Object.freeze([]),
-  userInputs: Object.freeze([]),
-});
-const EMPTY_PENDING_PREVIOUS: Pick<
-  OrchestrationV2ThreadProjection,
-  "runtimeRequests" | "turnItems"
-> = Object.freeze({
-  runtimeRequests: Object.freeze([]),
-  turnItems: Object.freeze([]),
-});
-
-function hasResolvedQuestionAnswers(
-  requests: OrchestrationV2ThreadProjection["runtimeRequests"],
-): boolean {
-  const cached = resolvedQuestionAnswersMemo.get(requests);
-  if (cached !== undefined) return cached;
-  const result = requests.some(
-    (request) => request.status === "resolved" && request.answers !== undefined,
-  );
-  resolvedQuestionAnswersMemo.set(requests, result);
-  return result;
-}
-
-function hasPendingRuntimeRequests(
-  requests: OrchestrationV2ThreadProjection["runtimeRequests"],
-): boolean {
-  const cached = hasPendingRuntimeRequestsMemo.get(requests);
-  if (cached !== undefined) return cached;
-  const result = requests.some((request) => request.status === "pending");
-  hasPendingRuntimeRequestsMemo.set(requests, result);
-  return result;
-}
-
-function memoizedActiveRunStopRequested(projection: ThreadStructure): boolean {
-  const cached = activeRunStopRequestedMemo.get(projection);
-  if (cached !== undefined) return cached;
-  const result = runStopRequested(projection, resolveActiveThreadRun(projection)?.id);
-  activeRunStopRequestedMemo.set(projection, result);
-  return result;
-}
-
-function memoizedPresentRunStop(
-  runs: OrchestrationV2ThreadProjection["runs"],
-  turnItems: OrchestrationV2ThreadProjection["turnItems"],
-): RunStopPresentation | null {
-  let byRuns = runStopMemo.get(turnItems);
-  if (byRuns !== undefined && byRuns.has(runs)) {
-    return byRuns.get(runs) ?? null;
-  }
-  const value = presentRunStop({ runs, turnItems });
-  if (byRuns === undefined) {
-    byRuns = new WeakMap();
-    runStopMemo.set(turnItems, byRuns);
-  }
-  byRuns.set(runs, value);
-  return value;
-}
-
-function memoizedCheckpointSummaries(
-  checkpoints: OrchestrationV2ThreadProjection["checkpoints"],
-  checkpointScopes: OrchestrationV2ThreadProjection["checkpointScopes"],
-  messages: OrchestrationV2ThreadProjection["messages"],
-): ReadonlyArray<ThreadCheckpointSummary> {
-  let byCheckpoints = checkpointSummariesMemo.get(messages);
-  let byScopes = byCheckpoints?.get(checkpoints);
-  const cached = byScopes?.get(checkpointScopes);
-  if (cached !== undefined) return cached;
-  const value = deriveThreadCheckpointSummaries({ checkpoints, checkpointScopes, messages });
-  if (byCheckpoints === undefined) {
-    byCheckpoints = new WeakMap();
-    checkpointSummariesMemo.set(messages, byCheckpoints);
-  }
-  if (byScopes === undefined) {
-    byScopes = new WeakMap();
-    byCheckpoints.set(checkpoints, byScopes);
-  }
-  byScopes.set(checkpointScopes, value);
-  return value;
-}
-
-function memoizedUsageLimitNoticeRows(projection: ThreadStructure): UsageLimitNoticeRows | null {
-  if (usageLimitNoticeMemo.has(projection)) {
-    return usageLimitNoticeMemo.get(projection) ?? null;
-  }
-  const value = deriveUsageLimitNoticeRows(projection);
-  usageLimitNoticeMemo.set(projection, value);
-  return value;
-}
 
 // Queued text, attachments and attribution all come from the message, so its identity covers them.
 function queueWorkflowStatesEqual(
@@ -330,22 +161,12 @@ function toThreadStructureThread(thread: AppThread): ThreadStructureThread {
 }
 
 function toThreadStructure(projection: OrchestrationV2ThreadProjection): ThreadStructure {
-  let turnItems = structureTurnItemArrays.get(projection.turnItems);
-  if (turnItems === undefined) {
-    turnItems = projection.turnItems.map(toThreadStructureTurnItem);
-    structureTurnItemArrays.set(projection.turnItems, turnItems);
-  }
-  let visibleTurnItems = structureVisibleTurnItemArrays.get(projection.visibleTurnItems);
-  if (visibleTurnItems === undefined) {
-    visibleTurnItems = projection.visibleTurnItems.map(toThreadStructureVisibleTurnItem);
-    structureVisibleTurnItemArrays.set(projection.visibleTurnItems, visibleTurnItems);
-  }
   const { updatedAt: _updatedAt, ...structure } = projection;
   return {
     ...structure,
     thread: toThreadStructureThread(projection.thread),
-    turnItems,
-    visibleTurnItems,
+    turnItems: projection.turnItems.map(toThreadStructureTurnItem),
+    visibleTurnItems: projection.visibleTurnItems.map(toThreadStructureVisibleTurnItem),
   };
 }
 
@@ -471,166 +292,32 @@ export function sameThreadStructure(
   );
 }
 
-type QuestionHistoryProjector<Row extends ThreadStructureVisibleTurnItem> = (projection: {
-  readonly visibleTurnItems: ReadonlyArray<Row>;
-  readonly runtimeRequests: OrchestrationV2ThreadProjection["runtimeRequests"];
-}) => ReadonlyArray<Row>;
-
-interface ThreadDetailMemoBox {
-  threadProjection: OrchestrationV2ThreadProjection | null;
-  threadValue: EnvironmentThread | null;
-  quietProjection: OrchestrationV2ThreadProjection | null;
-  quietValue: EnvironmentThreadStructure | null;
-  usageLimitThread: EnvironmentThreadStructure | null;
-  usageLimitValue: UsageLimitNoticeRows | null;
-  liveQuestionProjector: QuestionHistoryProjector<VisibleTurnItem> | null;
-  quietQuestionProjector: QuestionHistoryProjector<ThreadStructureVisibleTurnItem> | null;
-  visibleRows: OrchestrationV2ThreadProjection["visibleTurnItems"] | null;
-  visibleNotice: UsageLimitNoticeRows | null;
-  visibleValue: OrchestrationV2ThreadProjection["visibleTurnItems"];
-  timelineValue: OrchestrationV2ThreadProjection["visibleTurnItems"];
-  queuePrevious: Pick<
-    OrchestrationV2ThreadProjection,
-    "thread" | "runs" | "messages" | "providerThreads" | "providerSessions" | "providerTurns"
-  > | null;
-  queuePreviousStopRequested: boolean;
-  queuePreviousStructure: EnvironmentThreadStructure | null;
-  queueStopRequested: boolean;
-  queueValue: ThreadQueueWorkflowState | null;
-  runStopPrevious: Pick<OrchestrationV2ThreadProjection, "runs" | "turnItems"> | null;
-  runStopValue: RunStopPresentation | null;
-  queuedCountPrevious: Pick<OrchestrationV2ThreadProjection, "runs" | "messages"> | null;
-  queuedCountValue: number;
-  turnSubagentsPrevious: Pick<OrchestrationV2ThreadProjection, "runs" | "subagents"> | null;
-  turnSubagentsValue: ThreadTurnSubagents | null;
-  checkpointSummariesPrevious: Pick<
-    OrchestrationV2ThreadProjection,
-    "checkpoints" | "checkpointScopes" | "messages"
-  > | null;
-  checkpointSummariesValue: ReadonlyArray<ThreadCheckpointSummary>;
-  pendingRequestsPrevious: Pick<
-    OrchestrationV2ThreadProjection,
-    "runtimeRequests" | "turnItems"
-  > | null;
-  pendingRequestsValue: PendingThreadRequests | null;
-}
-
-function createThreadDetailMemoBox(): ThreadDetailMemoBox {
-  return {
-    threadProjection: null,
-    threadValue: null,
-    quietProjection: null,
-    quietValue: null,
-    usageLimitThread: null,
-    usageLimitValue: null,
-    liveQuestionProjector: null,
-    quietQuestionProjector: null,
-    visibleRows: null,
-    visibleNotice: null,
-    visibleValue: EMPTY_VISIBLE_TURN_ITEMS,
-    timelineValue: EMPTY_VISIBLE_TURN_ITEMS,
-    queuePrevious: null,
-    queuePreviousStopRequested: false,
-    queuePreviousStructure: null,
-    queueStopRequested: false,
-    queueValue: null,
-    runStopPrevious: null,
-    runStopValue: null,
-    queuedCountPrevious: null,
-    queuedCountValue: 0,
-    turnSubagentsPrevious: null,
-    turnSubagentsValue: null,
-    checkpointSummariesPrevious: null,
-    checkpointSummariesValue: EMPTY_CHECKPOINT_SUMMARIES,
-    pendingRequestsPrevious: null,
-    pendingRequestsValue: null,
-  };
-}
-
-function clearThreadDetailMemoBox(box: ThreadDetailMemoBox): void {
-  box.threadProjection = null;
-  box.threadValue = null;
-  box.quietProjection = null;
-  box.quietValue = null;
-  box.usageLimitThread = null;
-  box.usageLimitValue = null;
-  box.liveQuestionProjector = null;
-  box.quietQuestionProjector = null;
-  box.visibleRows = null;
-  box.visibleNotice = null;
-  box.visibleValue = EMPTY_VISIBLE_TURN_ITEMS;
-  box.timelineValue = EMPTY_VISIBLE_TURN_ITEMS;
-  box.queuePrevious = null;
-  box.queuePreviousStopRequested = false;
-  box.queuePreviousStructure = null;
-  box.queueStopRequested = false;
-  box.queueValue = null;
-  box.runStopPrevious = null;
-  box.runStopValue = null;
-  box.queuedCountPrevious = null;
-  box.queuedCountValue = 0;
-  box.turnSubagentsPrevious = null;
-  box.turnSubagentsValue = null;
-  box.checkpointSummariesPrevious = null;
-  box.checkpointSummariesValue = EMPTY_CHECKPOINT_SUMMARIES;
-  box.pendingRequestsPrevious = null;
-  box.pendingRequestsValue = null;
-}
-
 export function createEnvironmentThreadDetailAtoms<E>(
   threadStateAtom: (
     environmentId: ScopedThreadRef["environmentId"],
     threadId: ScopedThreadRef["threadId"],
   ) => Atom.Atom<AsyncResult.AsyncResult<EnvironmentThreadState, E>>,
-  peekRetainedState?: (
-    environmentId: ScopedThreadRef["environmentId"],
-    threadId: ScopedThreadRef["threadId"],
-  ) => EnvironmentThreadState | undefined,
 ) {
-  // Zero-dependency memo box per thread so derived atoms hold no closure references to projections
-  // once unmounted; WeakMap entries keyed by evicted projections can then GC immediately.
-  const detailCacheAtomFamily = Atom.family((key: string) =>
-    Atom.make((get): ThreadDetailMemoBox => {
-      const box = createThreadDetailMemoBox();
-      get.addFinalizer(() => clearThreadDetailMemoBox(box));
-      return box;
-    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-detail-cache:${key}`)),
-  );
-
-  // Resolve dependent family atoms outside `Atom.make` so `Atom.withLabel`'s lazy Error stack
-  // capture never runs while an outer `NodeImpl` is on V8's call stack and pins its `_value`.
   const threadStateValueAtomFamily = Atom.family((key: string) => {
     const ref = parseThreadKey(key);
-    const stateAtom = threadStateAtom(ref.environmentId, ref.threadId);
-    return Atom.make((get) => {
-      const result = get(stateAtom);
-      if (AsyncResult.isSuccess(result)) {
-        if (result.value !== EMPTY_ENVIRONMENT_THREAD_STATE || !result.waiting) {
-          return result.value;
-        }
-        return peekRetainedState?.(ref.environmentId, ref.threadId) ?? result.value;
-      }
-      if (AsyncResult.isInitial(result)) {
-        return (
-          peekRetainedState?.(ref.environmentId, ref.threadId) ?? EMPTY_ENVIRONMENT_THREAD_STATE
-        );
-      }
-      return AsyncResult.getOrElse(result, () => EMPTY_ENVIRONMENT_THREAD_STATE);
-    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-state-value:${key}`));
+    return Atom.make((get) =>
+      AsyncResult.getOrElse(
+        get(threadStateAtom(ref.environmentId, ref.threadId)),
+        () => EMPTY_ENVIRONMENT_THREAD_STATE,
+      ),
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-state-value:${key}`));
   });
 
   const threadAtomFamily = Atom.family((key: string) => {
     const ref = parseThreadKey(key);
-    const detailCacheAtom = detailCacheAtomFamily(key);
-    const stateValueAtom = threadStateValueAtomFamily(key);
+    let previousProjection: OrchestrationV2ThreadProjection | null = null;
+    let previousValue: EnvironmentThread | null = null;
     return Atom.make((get) => {
-      const cache = get(detailCacheAtom);
-      const projection = Option.getOrNull(get(stateValueAtom).data);
-      if (projection === cache.threadProjection) return cache.threadValue;
-      cache.threadProjection = projection;
-      cache.threadValue =
-        projection === null ? null : { environmentId: ref.environmentId, projection };
-      return cache.threadValue;
+      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+      if (projection === previousProjection) return previousValue;
+      previousProjection = projection;
+      previousValue = projection === null ? null : { environmentId: ref.environmentId, projection };
+      return previousValue;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread:${key}`));
   });
 
@@ -638,113 +325,69 @@ export function createEnvironmentThreadDetailAtoms<E>(
   // second. Readers of the thread's structure (runs, requests, which items
   // exist and their status) keep the previous value through those updates.
   const quietThreadAtomFamily = Atom.family((key: string) => {
-    const detailCacheAtom = detailCacheAtomFamily(key);
-    const threadAtom = threadAtomFamily(key);
+    let previousProjection: OrchestrationV2ThreadProjection | null = null;
+    let previous: EnvironmentThreadStructure | null = null;
     return Atom.make((get) => {
-      const cache = get(detailCacheAtom);
-      const next = get(threadAtom);
+      const next = get(threadAtomFamily(key));
       if (next === null) {
-        cache.quietProjection = null;
-        cache.quietValue = null;
+        previousProjection = null;
+        previous = null;
       } else if (
-        cache.quietProjection === null ||
-        !sameThreadStructure(cache.quietProjection, next.projection)
+        previousProjection === null ||
+        !sameThreadStructure(previousProjection, next.projection)
       ) {
-        cache.quietValue = {
+        previous = {
           environmentId: next.environmentId,
           projection: toThreadStructure(next.projection),
         };
       }
       // Comparing the latest projection lets consecutive replacements bypass history scans.
-      cache.quietProjection = next?.projection ?? null;
-      return cache.quietValue;
+      previousProjection = next?.projection ?? null;
+      return previous;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-quiet-thread:${key}`));
   });
 
   // Read from the structure so streamed text does not rescan runs and turn items.
   const usageLimitNoticeRowsAtomFamily = Atom.family((key: string) => {
-    const detailCacheAtom = detailCacheAtomFamily(key);
-    const quietThreadAtom = quietThreadAtomFamily(key);
+    let previous: EnvironmentThreadStructure | null = null;
+    let value: UsageLimitNoticeRows | null = null;
     return Atom.make((get) => {
-      const cache = get(detailCacheAtom);
-      const thread = get(quietThreadAtom);
-      if (thread !== cache.usageLimitThread) {
-        cache.usageLimitThread = thread;
-        cache.usageLimitValue =
-          thread === null ? null : memoizedUsageLimitNoticeRows(thread.projection);
+      const thread = get(quietThreadAtomFamily(key));
+      if (thread !== previous) {
+        previous = thread;
+        value = thread === null ? null : deriveUsageLimitNoticeRows(thread.projection);
       }
-      return cache.usageLimitValue;
+      return value;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-usage-limit-notice:${key}`));
   });
 
   // Presentation only: the projection keeps every row for other readers.
   const visibleTurnItemsAtomFamily = Atom.family((key: string) => {
-    const detailCacheAtom = detailCacheAtomFamily(key);
-    const stateValueAtom = threadStateValueAtomFamily(key);
-    const usageLimitNoticeRowsAtom = usageLimitNoticeRowsAtomFamily(key);
+    const projectQuestionHistory = createQuestionHistoryProjector();
+    let previousRows: OrchestrationV2ThreadProjection["visibleTurnItems"] | null = null;
+    let previousNotice: UsageLimitNoticeRows | null = null;
+    let previous = EMPTY_VISIBLE_TURN_ITEMS;
     return Atom.make((get): OrchestrationV2ThreadProjection["visibleTurnItems"] => {
-      const cache = get(detailCacheAtom);
-      const projection = Option.getOrNull(get(stateValueAtom).data);
-      if (projection === null) {
-        cache.visibleRows = null;
-        cache.visibleNotice = null;
-        cache.visibleValue = EMPTY_VISIBLE_TURN_ITEMS;
-        return EMPTY_VISIBLE_TURN_ITEMS;
+      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+      if (projection === null) return EMPTY_VISIBLE_TURN_ITEMS;
+      const rows = projectQuestionHistory(projection);
+      const notice = get(usageLimitNoticeRowsAtomFamily(key));
+      if (rows !== previousRows || notice !== previousNotice) {
+        previousRows = rows;
+        previousNotice = notice;
+        previous = withoutUsageLimitNoticeRows(rows, notice);
       }
-      let rows: OrchestrationV2ThreadProjection["visibleTurnItems"];
-      if (!hasResolvedQuestionAnswers(projection.runtimeRequests)) {
-        rows = projection.visibleTurnItems;
-      } else {
-        let byRequests = projectedLiveQuestionRowsMemo.get(projection.visibleTurnItems);
-        const cachedRows = byRequests?.get(projection.runtimeRequests);
-        if (cachedRows !== undefined) {
-          rows = cachedRows;
-        } else {
-          const projectQuestionHistory =
-            cache.liveQuestionProjector ??
-            (cache.liveQuestionProjector = createQuestionHistoryProjector());
-          rows = projectQuestionHistory(projection);
-          if (byRequests === undefined) {
-            byRequests = new WeakMap();
-            projectedLiveQuestionRowsMemo.set(projection.visibleTurnItems, byRequests);
-          }
-          byRequests.set(projection.runtimeRequests, rows);
-        }
-      }
-      const notice = get(usageLimitNoticeRowsAtom);
-      if (rows !== cache.visibleRows || notice !== cache.visibleNotice) {
-        cache.visibleRows = rows;
-        cache.visibleNotice = notice;
-        cache.visibleValue = withoutUsageLimitNoticeRows(rows, notice);
-      }
-      return cache.visibleValue;
+      return previous;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-visible-turn-items:${key}`));
   });
 
   const quietVisibleTurnItemsAtomFamily = Atom.family((key: string) => {
-    const detailCacheAtom = detailCacheAtomFamily(key);
-    const quietThreadAtom = quietThreadAtomFamily(key);
+    const projectQuestionHistory = createQuestionHistoryProjector<ThreadStructureVisibleTurnItem>();
     return Atom.make((get) => {
-      const cache = get(detailCacheAtom);
-      const thread = get(quietThreadAtom);
-      if (thread === null) return EMPTY_THREAD_STRUCTURE_TURN_ITEMS;
-      if (!hasResolvedQuestionAnswers(thread.projection.runtimeRequests)) {
-        return thread.projection.visibleTurnItems;
-      }
-      let byRequests = projectedQuietQuestionRowsMemo.get(thread.projection.visibleTurnItems);
-      const cachedRows = byRequests?.get(thread.projection.runtimeRequests);
-      if (cachedRows !== undefined) return cachedRows;
-      const projectQuestionHistory =
-        cache.quietQuestionProjector ??
-        (cache.quietQuestionProjector =
-          createQuestionHistoryProjector<ThreadStructureVisibleTurnItem>());
-      const rows = projectQuestionHistory(thread.projection);
-      if (byRequests === undefined) {
-        byRequests = new WeakMap();
-        projectedQuietQuestionRowsMemo.set(thread.projection.visibleTurnItems, byRequests);
-      }
-      byRequests.set(thread.projection.runtimeRequests, rows);
-      return rows;
+      const thread = get(quietThreadAtomFamily(key));
+      return thread === null
+        ? EMPTY_THREAD_STRUCTURE_TURN_ITEMS
+        : projectQuestionHistory(thread.projection);
     }).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`environment-quiet-thread-visible-turn-items:${key}`),
@@ -754,15 +397,11 @@ export function createEnvironmentThreadDetailAtoms<E>(
   // Holds while only streamed assistant text moves, so the timeline re-renders on structure;
   // each streaming message reads its text through assistantMessageTextAtom.
   const timelineVisibleTurnItemsAtomFamily = Atom.family((key: string) => {
-    const detailCacheAtom = detailCacheAtomFamily(key);
-    const visibleTurnItemsAtom = visibleTurnItemsAtomFamily(key);
+    let previous = EMPTY_VISIBLE_TURN_ITEMS;
     return Atom.make((get) => {
-      const cache = get(detailCacheAtom);
-      const next = get(visibleTurnItemsAtom);
-      if (!sameApartFromStreamedAssistantText(cache.timelineValue, next)) {
-        cache.timelineValue = next;
-      }
-      return cache.timelineValue;
+      const next = get(visibleTurnItemsAtomFamily(key));
+      if (!sameApartFromStreamedAssistantText(previous, next)) previous = next;
+      return previous;
     }).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`environment-thread-timeline-visible-turn-items:${key}`),
@@ -773,348 +412,237 @@ export function createEnvironmentThreadDetailAtoms<E>(
     const separator = key.lastIndexOf("\u0000");
     const thread = key.slice(0, separator);
     const itemId = key.slice(separator + 1);
-    const visibleTurnItemsAtom = visibleTurnItemsAtomFamily(thread);
-    let lastIndex = -1;
     return Atom.make((get) => {
-      const rows = get(visibleTurnItemsAtom);
-      if (lastIndex >= 0 && lastIndex < rows.length) {
-        const candidate = rows[lastIndex]!.item;
-        if (candidate.id === itemId) {
-          return candidate.type === "assistant_message" ? candidate.text : null;
-        }
-      }
-      // Visible and streaming messages sit near the end of long threads; scan backwards.
-      for (let index = rows.length - 1; index >= 0; index -= 1) {
-        const item = rows[index]!.item;
-        if (item.id === itemId) {
-          lastIndex = index;
-          return item.type === "assistant_message" ? item.text : null;
-        }
-      }
-      lastIndex = -1;
-      return null;
+      const item = get(visibleTurnItemsAtomFamily(thread)).find(
+        (visibleItem) => visibleItem.item.id === itemId,
+      )?.item;
+      return item?.type === "assistant_message" ? item.text : null;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-assistant-message-text:${key}`));
   });
 
   const queueWorkflowAtomFamily = Atom.family((key: string) => {
-    const detailCacheAtom = detailCacheAtomFamily(key);
-    const stateValueAtom = threadStateValueAtomFamily(key);
-    const quietThreadAtom = quietThreadAtomFamily(key);
+    let previous: Pick<
+      OrchestrationV2ThreadProjection,
+      "thread" | "runs" | "messages" | "providerThreads" | "providerSessions" | "providerTurns"
+    > | null = null;
+    let previousStopRequested = false;
+    let previousStructure: EnvironmentThreadStructure | null = null;
+    let stopRequested = false;
+    let value: ThreadQueueWorkflowState | null = null;
     return Atom.make((get) => {
-      const cache = get(detailCacheAtom);
-      const projection = Option.getOrNull(get(stateValueAtom).data);
+      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
       // The structure holds through streamed text, so Stop is checked without a scan per chunk.
-      const structure = get(quietThreadAtom);
-      if (structure !== cache.queuePreviousStructure) {
-        cache.queuePreviousStructure = structure;
-        cache.queueStopRequested =
-          structure !== null && memoizedActiveRunStopRequested(structure.projection);
+      const structure = get(quietThreadAtomFamily(key));
+      if (structure !== previousStructure) {
+        previousStructure = structure;
+        stopRequested =
+          structure !== null &&
+          runStopRequested(structure.projection, resolveActiveThreadRun(structure.projection)?.id);
       }
       if (projection === null) {
-        cache.queuePrevious = null;
-        cache.queueValue = null;
+        previous = null;
+        value = null;
       } else if (
-        cache.queuePrevious === null ||
-        cache.queueStopRequested !== cache.queuePreviousStopRequested ||
-        projection.thread !== cache.queuePrevious.thread ||
-        projection.runs !== cache.queuePrevious.runs ||
-        (projection.messages !== cache.queuePrevious.messages &&
-          !sameProjectionArray(
-            cache.queuePrevious.messages,
-            projection.messages,
-            sameMessageStructure,
-          )) ||
-        projection.providerThreads !== cache.queuePrevious.providerThreads ||
-        projection.providerSessions !== cache.queuePrevious.providerSessions ||
-        projection.providerTurns !== cache.queuePrevious.providerTurns
+        previous === null ||
+        stopRequested !== previousStopRequested ||
+        projection.thread !== previous.thread ||
+        projection.runs !== previous.runs ||
+        projection.messages !== previous.messages ||
+        projection.providerThreads !== previous.providerThreads ||
+        projection.providerSessions !== previous.providerSessions ||
+        projection.providerTurns !== previous.providerTurns
       ) {
-        let next = queueWorkflowMemo.get(projection);
-        if (next === undefined) {
-          next = deriveThreadQueueWorkflowState(projection);
-          queueWorkflowMemo.set(projection, next);
-        }
-        if (cache.queueValue === null || !queueWorkflowStatesEqual(cache.queueValue, next)) {
-          cache.queueValue = next;
-        }
+        const next = deriveThreadQueueWorkflowState(projection);
+        if (value === null || !queueWorkflowStatesEqual(value, next)) value = next;
         const { thread, runs, messages, providerThreads, providerSessions, providerTurns } =
           projection;
-        cache.queuePrevious = {
-          thread,
-          runs,
-          messages,
-          providerThreads,
-          providerSessions,
-          providerTurns,
-        };
-        cache.queuePreviousStopRequested = cache.queueStopRequested;
-      } else if (projection.messages !== cache.queuePrevious.messages) {
-        cache.queuePrevious = { ...cache.queuePrevious, messages: projection.messages };
+        previous = { thread, runs, messages, providerThreads, providerSessions, providerTurns };
+        previousStopRequested = stopRequested;
       }
-      return cache.queueValue;
+      return value;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-queue:${key}`));
   });
   const runStopAtomFamily = Atom.family((key: string) => {
-    const detailCacheAtom = detailCacheAtomFamily(key);
-    const stateValueAtom = threadStateValueAtomFamily(key);
+    let previous: Pick<OrchestrationV2ThreadProjection, "runs" | "turnItems"> | null = null;
+    let stop: RunStopPresentation | null = null;
     return Atom.make((get) => {
-      const cache = get(detailCacheAtom);
-      const projection = Option.getOrNull(get(stateValueAtom).data);
+      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
       if (projection === null) {
-        cache.runStopPrevious = null;
-        cache.runStopValue = null;
+        previous = null;
+        stop = null;
       } else if (
-        projection.runs !== cache.runStopPrevious?.runs ||
-        projection.turnItems !== cache.runStopPrevious?.turnItems
+        projection.runs !== previous?.runs ||
+        projection.turnItems !== previous?.turnItems
       ) {
         const { runs, turnItems } = projection;
-        cache.runStopPrevious = { runs, turnItems };
-        const next = memoizedPresentRunStop(runs, turnItems);
+        previous = { runs, turnItems };
+        const next = presentRunStop(previous);
         if (
-          next?.state !== cache.runStopValue?.state ||
-          next?.runId !== cache.runStopValue?.runId ||
-          next?.requestedAt !== cache.runStopValue?.requestedAt ||
-          next?.background !== cache.runStopValue?.background
-        ) {
-          cache.runStopValue = next;
-        }
+          next?.state !== stop?.state ||
+          next?.runId !== stop?.runId ||
+          next?.requestedAt !== stop?.requestedAt ||
+          next?.background !== stop?.background
+        )
+          stop = next;
       }
-      return cache.runStopValue;
+      return stop;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-run-stop:${key}`));
   });
   const queuedCountAtomFamily = Atom.family((key: string) => {
-    const detailCacheAtom = detailCacheAtomFamily(key);
-    const stateValueAtom = threadStateValueAtomFamily(key);
+    let previous: Pick<OrchestrationV2ThreadProjection, "runs" | "messages"> | null = null;
+    let count = 0;
     return Atom.make((get) => {
-      const cache = get(detailCacheAtom);
-      const projection = Option.getOrNull(get(stateValueAtom).data);
+      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
       if (projection === null) {
-        cache.queuedCountPrevious = null;
-        cache.queuedCountValue = 0;
-      } else if (
-        cache.queuedCountPrevious === null ||
-        projection.runs !== cache.queuedCountPrevious.runs ||
-        (projection.messages !== cache.queuedCountPrevious.messages &&
-          !sameProjectionArray(
-            cache.queuedCountPrevious.messages,
-            projection.messages,
-            sameMessageStructure,
-          ))
-      ) {
+        previous = null;
+        count = 0;
+      } else if (projection.runs !== previous?.runs || projection.messages !== previous?.messages) {
         const { runs, messages } = projection;
-        cache.queuedCountPrevious = { runs, messages };
-        let byMessages = queuedCountMemo.get(runs);
-        const cached = byMessages?.get(messages);
-        if (cached !== undefined) {
-          cache.queuedCountValue = cached;
-        } else {
-          cache.queuedCountValue = getUserQueuedThreadRuns(cache.queuedCountPrevious).length;
-          if (byMessages === undefined) {
-            byMessages = new WeakMap();
-            queuedCountMemo.set(runs, byMessages);
-          }
-          byMessages.set(messages, cache.queuedCountValue);
-        }
-      } else if (projection.messages !== cache.queuedCountPrevious.messages) {
-        cache.queuedCountPrevious = { ...cache.queuedCountPrevious, messages: projection.messages };
+        previous = { runs, messages };
+        count = getUserQueuedThreadRuns(previous).length;
       }
-      return cache.queuedCountValue;
+      return count;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-queue-count:${key}`));
   });
 
   const turnSubagentsAtomFamily = Atom.family((key: string) => {
-    const detailCacheAtom = detailCacheAtomFamily(key);
-    const stateValueAtom = threadStateValueAtomFamily(key);
+    let previous: Pick<OrchestrationV2ThreadProjection, "runs" | "subagents"> | null = null;
+    let value: ThreadTurnSubagents | null = null;
     return Atom.make((get) => {
-      const cache = get(detailCacheAtom);
-      const projection = Option.getOrNull(get(stateValueAtom).data);
+      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
       if (projection === null) {
-        cache.turnSubagentsPrevious = null;
-        cache.turnSubagentsValue = null;
+        previous = null;
+        value = null;
       } else if (
-        projection.runs !== cache.turnSubagentsPrevious?.runs ||
-        projection.subagents !== cache.turnSubagentsPrevious?.subagents
+        projection.runs !== previous?.runs ||
+        projection.subagents !== previous?.subagents
       ) {
         const { runs, subagents } = projection;
-        cache.turnSubagentsPrevious = { runs, subagents };
-        let byRuns = turnSubagentsMemo.get(subagents);
-        const cached = byRuns?.get(runs);
-        if (cached !== undefined) {
-          cache.turnSubagentsValue = cached;
-        } else {
-          const derived = deriveThreadTurnSubagents(cache.turnSubagentsPrevious);
-          cache.turnSubagentsValue = derived;
-          if (byRuns === undefined) {
-            byRuns = new WeakMap();
-            turnSubagentsMemo.set(subagents, byRuns);
-          }
-          byRuns.set(runs, derived);
-        }
+        previous = { runs, subagents };
+        value = deriveThreadTurnSubagents(previous);
       }
-      return cache.turnSubagentsValue;
+      return value;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-turn-subagents:${key}`));
   });
 
   const checkpointSummariesAtomFamily = Atom.family((key: string) => {
-    const detailCacheAtom = detailCacheAtomFamily(key);
-    const stateValueAtom = threadStateValueAtomFamily(key);
+    let previous: Pick<
+      OrchestrationV2ThreadProjection,
+      "checkpoints" | "checkpointScopes" | "messages"
+    > | null = null;
+    let value = EMPTY_CHECKPOINT_SUMMARIES;
     return Atom.make((get) => {
-      const cache = get(detailCacheAtom);
-      const projection = Option.getOrNull(get(stateValueAtom).data);
+      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
       if (projection === null) {
-        cache.checkpointSummariesPrevious = null;
-        cache.checkpointSummariesValue = EMPTY_CHECKPOINT_SUMMARIES;
+        previous = null;
+        value = EMPTY_CHECKPOINT_SUMMARIES;
       } else if (
-        cache.checkpointSummariesPrevious === null ||
-        projection.checkpoints !== cache.checkpointSummariesPrevious.checkpoints ||
-        projection.checkpointScopes !== cache.checkpointSummariesPrevious.checkpointScopes ||
-        (projection.messages !== cache.checkpointSummariesPrevious.messages &&
-          !sameProjectionArray(
-            cache.checkpointSummariesPrevious.messages,
-            projection.messages,
-            sameMessageStructure,
-          ))
+        projection.checkpoints !== previous?.checkpoints ||
+        projection.checkpointScopes !== previous?.checkpointScopes ||
+        projection.messages !== previous?.messages
       ) {
         const { checkpoints, checkpointScopes, messages } = projection;
-        const next = memoizedCheckpointSummaries(checkpoints, checkpointScopes, messages);
+        const next = deriveThreadCheckpointSummaries({ checkpoints, checkpointScopes, messages });
         // The same checkpoints give the same summaries; messages only pick each assistant message.
         if (
-          checkpoints !== cache.checkpointSummariesPrevious?.checkpoints ||
-          checkpointScopes !== cache.checkpointSummariesPrevious?.checkpointScopes ||
+          checkpoints !== previous?.checkpoints ||
+          checkpointScopes !== previous?.checkpointScopes ||
           next.some(
-            (summary, index) =>
-              summary.assistantMessageId !==
-              cache.checkpointSummariesValue[index]?.assistantMessageId,
+            (summary, index) => summary.assistantMessageId !== value[index]?.assistantMessageId,
           )
-        ) {
-          cache.checkpointSummariesValue = next;
-        }
-        cache.checkpointSummariesPrevious = { checkpoints, checkpointScopes, messages };
-      } else if (projection.messages !== cache.checkpointSummariesPrevious.messages) {
-        cache.checkpointSummariesPrevious = {
-          ...cache.checkpointSummariesPrevious,
-          messages: projection.messages,
-        };
+        )
+          value = next;
+        previous = { checkpoints, checkpointScopes, messages };
       }
-      return cache.checkpointSummariesValue;
+      return value;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-checkpoint-summaries:${key}`));
   });
 
-  const lastVisitedAtAtomFamily = Atom.family((key: string) => {
-    const stateValueAtom = threadStateValueAtomFamily(key);
-    return Atom.make(
-      (get) => Option.getOrNull(get(stateValueAtom).data)?.thread.lastVisitedAt ?? null,
-    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-last-visited:${key}`));
-  });
-  const updatedAtAtomFamily = Atom.family((key: string) => {
-    const stateValueAtom = threadStateValueAtomFamily(key);
-    return Atom.make((get) => Option.getOrNull(get(stateValueAtom).data)?.updatedAt ?? null).pipe(
-      Atom.setIdleTTL(0),
-      Atom.withLabel(`environment-thread-updated-at:${key}`),
-    );
-  });
-  const worktreePathAtomFamily = Atom.family((key: string) => {
-    const stateValueAtom = threadStateValueAtomFamily(key);
-    return Atom.make(
-      (get) => Option.getOrNull(get(stateValueAtom).data)?.thread.worktreePath ?? null,
-    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-worktree:${key}`));
-  });
+  const lastVisitedAtAtomFamily = Atom.family((key: string) =>
+    Atom.make(
+      (get) =>
+        Option.getOrNull(get(threadStateValueAtomFamily(key)).data)?.thread.lastVisitedAt ?? null,
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-last-visited:${key}`)),
+  );
+  const updatedAtAtomFamily = Atom.family((key: string) =>
+    Atom.make(
+      (get) => Option.getOrNull(get(threadStateValueAtomFamily(key)).data)?.updatedAt ?? null,
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-updated-at:${key}`)),
+  );
+  const worktreePathAtomFamily = Atom.family((key: string) =>
+    Atom.make(
+      (get) =>
+        Option.getOrNull(get(threadStateValueAtomFamily(key)).data)?.thread.worktreePath ?? null,
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-worktree:${key}`)),
+  );
   const pendingRequestsAtomFamily = Atom.family((key: string) => {
-    const detailCacheAtom = detailCacheAtomFamily(key);
-    const stateValueAtom = threadStateValueAtomFamily(key);
+    let previous: Pick<OrchestrationV2ThreadProjection, "runtimeRequests" | "turnItems"> | null =
+      null;
+    let value: PendingThreadRequests | null = null;
     return Atom.make((get) => {
-      const cache = get(detailCacheAtom);
-      const projection = Option.getOrNull(get(stateValueAtom).data);
+      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
       if (projection === null) {
-        cache.pendingRequestsPrevious = null;
-        cache.pendingRequestsValue = null;
-        return cache.pendingRequestsValue;
-      }
-      if (!hasPendingRuntimeRequests(projection.runtimeRequests)) {
-        cache.pendingRequestsPrevious = EMPTY_PENDING_PREVIOUS;
-        cache.pendingRequestsValue = EMPTY_PENDING_THREAD_REQUESTS;
-        return cache.pendingRequestsValue;
-      }
-      let byRequests = pendingRequestsMemo.get(projection.turnItems);
-      const cached = byRequests?.get(projection.runtimeRequests);
-      if (cached !== undefined) {
-        cache.pendingRequestsPrevious = {
-          runtimeRequests: cached.runtimeRequests,
-          turnItems: cached.turnItems,
-        };
-        cache.pendingRequestsValue = cached.value;
-        return cache.pendingRequestsValue;
+        previous = null;
+        value = null;
+        return value;
       }
       const runtimeRequests = projection.runtimeRequests.filter(
         (request) => request.status === "pending",
       );
       const ids = new Set(runtimeRequests.map((request) => request.id));
-      const turnItems = projection.turnItems.filter(
-        (item) =>
-          (item.type === "approval_request" || item.type === "user_input_request") &&
-          ids.has(item.requestId),
-      );
+      const turnItems =
+        ids.size === 0
+          ? []
+          : projection.turnItems.filter(
+              (item) =>
+                (item.type === "approval_request" || item.type === "user_input_request") &&
+                ids.has(item.requestId),
+            );
       if (
-        cache.pendingRequestsPrevious === null ||
-        !arrayElementsEqual(cache.pendingRequestsPrevious.runtimeRequests, runtimeRequests) ||
-        !arrayElementsEqual(cache.pendingRequestsPrevious.turnItems, turnItems)
+        previous === null ||
+        !arrayElementsEqual(previous.runtimeRequests, runtimeRequests) ||
+        !arrayElementsEqual(previous.turnItems, turnItems)
       ) {
-        cache.pendingRequestsPrevious = { runtimeRequests, turnItems };
-        cache.pendingRequestsValue = derivePendingThreadRequests(cache.pendingRequestsPrevious);
+        previous = { runtimeRequests, turnItems };
+        value = derivePendingThreadRequests(previous);
       }
-      if (cache.pendingRequestsValue !== null) {
-        if (byRequests === undefined) {
-          byRequests = new WeakMap();
-          pendingRequestsMemo.set(projection.turnItems, byRequests);
-        }
-        byRequests.set(projection.runtimeRequests, {
-          runtimeRequests,
-          turnItems,
-          value: cache.pendingRequestsValue,
-        });
-      }
-      return cache.pendingRequestsValue;
+      return value;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-pending-requests:${key}`));
   });
 
-  const statusAtomFamily = Atom.family((key: string) => {
-    const stateValueAtom = threadStateValueAtomFamily(key);
-    return Atom.make((get) => get(stateValueAtom).status).pipe(
+  const statusAtomFamily = Atom.family((key: string) =>
+    Atom.make((get) => get(threadStateValueAtomFamily(key)).status).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`environment-thread-status:${key}`),
-    );
-  });
-  const sequenceAtomFamily = Atom.family((key: string) => {
-    const stateValueAtom = threadStateValueAtomFamily(key);
-    return Atom.make((get) => get(stateValueAtom).sequence).pipe(
+    ),
+  );
+  const sequenceAtomFamily = Atom.family((key: string) =>
+    Atom.make((get) => get(threadStateValueAtomFamily(key)).sequence).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`environment-thread-sequence:${key}`),
-    );
-  });
-  const errorAtomFamily = Atom.family((key: string) => {
-    const stateValueAtom = threadStateValueAtomFamily(key);
-    return Atom.make((get) => Option.getOrNull(get(stateValueAtom).error)).pipe(
+    ),
+  );
+  const errorAtomFamily = Atom.family((key: string) =>
+    Atom.make((get) => Option.getOrNull(get(threadStateValueAtomFamily(key)).error)).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`environment-thread-error:${key}`),
-    );
-  });
-  const historyAtomFamily = Atom.family((key: string) => {
-    const stateValueAtom = threadStateValueAtomFamily(key);
-    return Atom.make((get) => get(stateValueAtom).history).pipe(
+    ),
+  );
+  const historyAtomFamily = Atom.family((key: string) =>
+    Atom.make((get) => get(threadStateValueAtomFamily(key)).history).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`environment-thread-history:${key}`),
-    );
-  });
+    ),
+  );
 
-  const workspaceMutationIdAtomFamily = Atom.family((key: string) => {
-    const quietVisibleTurnItemsAtom = quietVisibleTurnItemsAtomFamily(key);
-    const checkpointSummariesAtom = checkpointSummariesAtomFamily(key);
-    return Atom.make((get) =>
+  const workspaceMutationIdAtomFamily = Atom.family((key: string) =>
+    Atom.make((get) =>
       deriveWorkspaceMutationId(
-        get(quietVisibleTurnItemsAtom),
-        get(checkpointSummariesAtom).at(-1)?.completedAt ?? null,
+        get(quietVisibleTurnItemsAtomFamily(key)),
+        get(checkpointSummariesAtomFamily(key)).at(-1)?.completedAt ?? null,
       ),
-    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-workspace-mutation-id:${key}`));
-  });
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-workspace-mutation-id:${key}`)),
+  );
 
   return {
     worktreePathAtom: (ref: ScopedThreadRef) => worktreePathAtomFamily(threadKey(ref)),

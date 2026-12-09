@@ -591,7 +591,6 @@ export const layer = Layer.effectDiscard(
       },
     );
 
-    // Untraced so periodic activity leases do not trigger idle OTLP trace flushes.
     const report = Effect.gen(function* () {
       const entries = yield* SubscriptionRef.get(registry.entries);
       const enabledEntries = [...entries.entries()].filter(([, entry]) => entry.enabled);
@@ -601,7 +600,7 @@ export const layer = Layer.effectDiscard(
       for (const [environmentId, entry] of enabledEntries) {
         yield* forkEnvironmentReport(environmentId, entry);
       }
-    }).pipe(Effect.withTracerEnabled(false));
+    }).pipe(Effect.withSpan("web.backgroundActivity.report"));
 
     yield* Effect.acquireRelease(
       Effect.sync(() => {
@@ -611,7 +610,6 @@ export const layer = Layer.effectDiscard(
         window.addEventListener("blur", requestReport);
         window.addEventListener("online", handleOnline);
         window.addEventListener("pointermove", recordInteraction);
-        window.addEventListener("pointerdown", recordInteraction, passiveListenerOptions);
         window.addEventListener("keydown", recordInteraction);
         window.addEventListener("wheel", recordInteraction, passiveListenerOptions);
         window.addEventListener("touchstart", recordInteraction, passiveListenerOptions);
@@ -629,7 +627,6 @@ export const layer = Layer.effectDiscard(
           window.removeEventListener("blur", requestReport);
           window.removeEventListener("online", handleOnline);
           window.removeEventListener("pointermove", recordInteraction);
-          window.removeEventListener("pointerdown", recordInteraction);
           window.removeEventListener("keydown", recordInteraction);
           window.removeEventListener("wheel", recordInteraction);
           window.removeEventListener("touchstart", recordInteraction);

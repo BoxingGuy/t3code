@@ -85,18 +85,9 @@ export const make = Effect.gen(function* () {
     return commitHash;
   });
 
-  const userDataPathCache = yield* Ref.make<Option.Option<string>>(Option.none());
-  const userDataPath = Effect.gen(function* () {
-    const cached = yield* Ref.get(userDataPathCache);
-    if (Option.isSome(cached)) {
-      return cached.value;
-    }
-    const resolved = yield* DesktopUserData.resolveUserDataPath(environment).pipe(
-      Effect.provide(userDataContext),
-    );
-    yield* Ref.set(userDataPathCache, Option.some(resolved));
-    return resolved;
-  });
+  const userDataPath = DesktopUserData.resolveUserDataPath(environment).pipe(
+    Effect.provide(userDataContext),
+  );
 
   const configure = Effect.gen(function* () {
     const commitHash = yield* resolveAboutCommitHash;

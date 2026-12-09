@@ -9,9 +9,10 @@ import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
+import { readAntigravityChildWork } from "../provider/acp/AntigravityChildWork.ts";
+import { resolveAntigravityInstanceDirectories } from "../provider/antigravityAuthSupport.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 
 /** Reads what a provider-native subagent's children did, on demand. Other providers stream real child sessions. */
@@ -28,7 +29,6 @@ export class NativeChildWorkQuery extends Context.Service<
 >()("t3/orchestration-v2/NativeChildWorkQuery") {}
 
 const NO_CHILDREN: OrchestrationV2GetNativeChildWorkResult = { children: [] };
-const isNativeChildWorkError = Schema.is(OrchestrationV2GetNativeChildWorkError);
 
 const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
@@ -93,16 +93,6 @@ const make = Effect.gen(function* () {
       if (!rootSessionId || providerThread?.providerInstanceId !== subagent.providerInstanceId) {
         return NO_CHILDREN;
       }
-      const [{ readAntigravityChildWork }, { resolveAntigravityInstanceDirectories }] =
-        yield* Effect.tryPromise({
-          try: () =>
-            Promise.all([
-              import("../provider/acp/AntigravityChildWork.ts"),
-              import("../provider/antigravityAuthSupport.ts"),
-            ]),
-          catch: (cause) =>
-            new OrchestrationV2GetNativeChildWorkError({ threadId: input.threadId, cause }),
-        });
       const directories = yield* resolveAntigravityInstanceDirectories(
         stateDir,
         subagent.providerInstanceId,
@@ -124,10 +114,9 @@ const make = Effect.gen(function* () {
     },
     (effect, input) =>
       effect.pipe(
-        Effect.mapError((cause) =>
-          isNativeChildWorkError(cause)
-            ? cause
-            : new OrchestrationV2GetNativeChildWorkError({ threadId: input.threadId, cause }),
+        Effect.mapError(
+          (cause) =>
+            new OrchestrationV2GetNativeChildWorkError({ threadId: input.threadId, cause }),
         ),
       ),
   );

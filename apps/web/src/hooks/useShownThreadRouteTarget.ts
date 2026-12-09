@@ -1,3 +1,4 @@
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { useMatches } from "@tanstack/react-router";
 import { useState } from "react";
 
@@ -8,6 +9,11 @@ import {
 import type { ThreadRouteTarget } from "../threadRoutes";
 import { useThreadRouteTarget } from "./useThreadRouteTarget";
 
+function threadRouteTargetKey(target: ThreadRouteTarget | null) {
+  if (!target) return null;
+  return target.kind === "server" ? scopedThreadKey(target.threadRef) : target.draftId;
+}
+
 /** Settings and Usage render over the thread that opened them; that thread stays the shown one. */
 export function useShownThreadRouteTarget() {
   const routeTarget = useThreadRouteTarget();
@@ -15,12 +21,11 @@ export function useShownThreadRouteTarget() {
   const modalOpen = useMatches({
     select: (matches) => matches.some((match) => isAppModalPage(match.pathname)),
   });
-  const [backgroundTarget, setBackgroundTarget] = useState<ThreadRouteTarget | null>(() =>
+  const [backgroundTarget, setBackgroundTarget] = useState(() =>
     modalOpen ? getAppModalReturnThreadTarget() : routeTarget,
   );
-  if (!modalOpen && backgroundTarget !== routeTarget) {
+  if (!modalOpen && threadRouteTargetKey(backgroundTarget) !== threadRouteTargetKey(routeTarget)) {
     setBackgroundTarget(routeTarget);
   }
-  const shownTarget = modalOpen ? backgroundTarget : routeTarget;
-  return { shownTarget, modalOpen };
+  return { shownTarget: modalOpen ? backgroundTarget : routeTarget, modalOpen };
 }

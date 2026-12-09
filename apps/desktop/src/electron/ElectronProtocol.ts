@@ -9,11 +9,14 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Mime from "effect/http/Mime";
 import * as Ref from "effect/Ref";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
 import * as Electron from "electron";
+
+import type { CustomFrontendSource } from "../app/DesktopCustomFrontend.ts";
+import { unavailableHtml } from "../window/DesktopFrontendPages.ts";
+import { proxyRequest } from "./FrontendServer.ts";
 
 export const DESKTOP_HOST = "app";
 const DESKTOP_PRODUCTION_SCHEME = "t3code";
@@ -58,7 +61,8 @@ export class ElectronProtocolUnregistrationError extends Schema.TaggedError<Elec
 export type DesktopProtocolRegistrationInput = {
   readonly scheme: string;
   readonly clerkFrontendApiHostname: string | undefined;
-} & ({ readonly targetOrigin: URL } | { readonly assetDirectory: string });
+  readonly custom: () => CustomFrontendSource | undefined;
+} & ({ readonly assetDirectory: string } | { readonly targetOrigin: URL });
 
 export class ElectronProtocol extends Context.Service<
   ElectronProtocol,
@@ -143,70 +147,6 @@ const registerDesktopSchemePrivileges = Effect.sync(registerDesktopSchemePrivile
 );
 
 export const layerSchemePrivileges = Layer.effectDiscard(registerDesktopSchemePrivileges);
-
-class ElectronProtocolFetchError extends Schema.TaggedError<ElectronProtocolFetchError>()(
-  "ElectronProtocolFetchError",
-  { cause: Schema.Defect() },
-) {}
-
-const netFetch = (url: string, init: RequestInit) =>
-  Effect.tryPromise({
-    try: () => Electron.net.fetch(url, init),
-    catch: (cause) => new ElectronProtocolFetchError({ cause }),
-  });
-
-const fetchWithTransientRetry = (url: string, init: RequestInit) =>
-  netFetch(url, init).pipe(
-    Effect.retry({ schedule: Schedule.exponential("50 millis", 3), times: 2 }),
-  );
-
-const proxyRequest = Effect.fn("desktop.protocol.proxyRequest")(function* (
-  request: Request,
-  targetOrigin: URL,
-  contentSecurityPolicy: string,
-) {
-  const requestUrl = new URL(request.url);
-  if (requestUrl.host !== DESKTOP_HOST) {
-    return new Response(null, { status: 404 });
-  }
-
-  // Assign the path so leading slashes cannot replace the configured host.
-  const targetUrl = new URL(targetOrigin);
-  targetUrl.pathname = requestUrl.pathname;
-  targetUrl.search = requestUrl.search;
-  const headers = new Headers(request.headers);
-  const headersToRemove: string[] = [];
-  for (const name of headers.keys()) {
-    if (
-      name === "host" ||
-      name === "origin" ||
-      name === "referer" ||
-      name === "connection" ||
-      name === "content-length" ||
-      name === "accept-encoding" ||
-      name === "upgrade-insecure-requests" ||
-      name.startsWith("sec-fetch-")
-    ) {
-      headersToRemove.push(name);
-    }
-  }
-  for (const name of headersToRemove) {
-    headers.delete(name);
-  }
-  const init: RequestInit = {
-    method: request.method,
-    headers,
-  };
-  if (request.method !== "GET" && request.method !== "HEAD") {
-    init.body = request.body;
-    (init as RequestInit & { duplex: "half" }).duplex = "half";
-  }
-  const response =
-    request.method === "GET" || request.method === "HEAD"
-      ? yield* fetchWithTransientRetry(targetUrl.toString(), init)
-      : yield* netFetch(targetUrl.toString(), init);
-  return withContentSecurityPolicy(response, contentSecurityPolicy);
-});
 
 const HOT_ASSET_MIME_TYPES: Readonly<Record<string, string>> = {
   ".js": "text/javascript; charset=utf-8",
@@ -345,12 +285,13 @@ async function serveDesktopAssetFast(input: {
   readonly root: string;
   readonly rootWithSep: string;
   readonly indexPath: string;
+  readonly local: boolean;
   readonly contentSecurityPolicy: string;
   readonly cspHeaders: Readonly<Record<string, string>>;
-  readonly consumePreloadedIndexHtml: () => Promise<Buffer | null> | null;
-  readonly consumePreloadedAsset: (assetPath: string) => Promise<Buffer | null> | null;
+  readonly consumePreloadedIndexHtml: (() => Promise<Buffer | null> | null) | null;
+  readonly consumePreloadedAsset: ((assetPath: string) => Promise<Buffer | null> | null) | null;
 }): Promise<Response> {
-  const { request, root, rootWithSep, indexPath, contentSecurityPolicy, cspHeaders } = input;
+  const { request, root, rootWithSep, indexPath, local, contentSecurityPolicy, cspHeaders } = input;
   const url = new URL(request.url);
   if (url.host !== DESKTOP_HOST) return new Response(null, { status: 404, headers: cspHeaders });
   if (request.method !== "GET" && request.method !== "HEAD") {
@@ -369,31 +310,44 @@ async function serveDesktopAssetFast(input: {
   if (assetPath !== root && !assetPath.startsWith(rootWithSep)) {
     return new Response(null, { status: 404, headers: cspHeaders });
   }
-  // Read the target asset directly to halve FS syscalls (skipping a separate stat on cache hits).
+  const mayFallbackToIndex = NodePath.extname(assetPath) === "" || isDocumentRequest(request);
   let filePath = assetPath;
   let contents: Buffer | null = null;
+  const readValidated = async (candidate: string): Promise<Buffer | null> => {
+    if (local) {
+      const resolved = await NodeFSP.realpath(candidate).catch(() => null);
+      if (resolved === null || !resolved.startsWith(rootWithSep)) {
+        return null;
+      }
+      return readAssetFileOrNull(resolved);
+    }
+    return readAssetFileOrNull(candidate);
+  };
   if (assetPath !== root) {
-    const preloadedAsset = input.consumePreloadedAsset(assetPath);
+    const preloadedAsset =
+      !local && input.consumePreloadedAsset !== null
+        ? input.consumePreloadedAsset(assetPath)
+        : null;
     contents =
-      preloadedAsset !== null ? await preloadedAsset : await readAssetFileOrNull(assetPath);
+      preloadedAsset !== null ? await preloadedAsset : await readValidated(assetPath);
   }
   if (contents === null) {
-    if (assetPath !== root) {
-      const wantsHtml = request.headers.get("accept")?.includes("text/html") ?? false;
-      if (NodePath.extname(assetPath) !== "" && !wantsHtml) {
-        return new Response(null, { status: 404, headers: cspHeaders });
-      }
+    if (assetPath !== root && !mayFallbackToIndex) {
+      return new Response(null, { status: 404, headers: cspHeaders });
     }
     filePath = indexPath;
-    const preloaded = input.consumePreloadedIndexHtml();
-    contents = preloaded !== null ? await preloaded : await readAssetFileOrNull(indexPath);
+    const preloaded =
+      !local && input.consumePreloadedIndexHtml !== null
+        ? input.consumePreloadedIndexHtml()
+        : null;
+    contents = preloaded !== null ? await preloaded : await readValidated(indexPath);
   }
   if (contents === null) return new Response(null, { status: 404, headers: cspHeaders });
   const headers: Record<string, string> = {
     "content-type": resolveAssetContentType(filePath),
     "content-security-policy": contentSecurityPolicy,
   };
-  if (filePath === assetPath && pathname.startsWith("/assets/")) {
+  if (!local && filePath === assetPath && pathname.startsWith("/assets/")) {
     headers["cache-control"] = IMMUTABLE_ASSET_CACHE_CONTROL;
   }
   // Slice the exact view instead of copying, without exposing the rest of a pooled Buffer slab.
@@ -402,6 +356,13 @@ async function serveDesktopAssetFast(input: {
       ? new Uint8Array(contents.buffer, contents.byteOffset, contents.byteLength)
       : new Uint8Array(contents);
   return new Response(request.method === "HEAD" ? null : body, { headers });
+}
+
+function isDocumentRequest(request: Request) {
+  const destination = request.headers.get("sec-fetch-dest");
+  return destination === null
+    ? request.headers.get("accept")?.includes("text/html") === true
+    : destination === "document";
 }
 
 /** @public */
@@ -477,26 +438,65 @@ export const make = Effect.gen(function* () {
       yield* Effect.acquireRelease(
         Effect.try({
           try: () => {
-            Electron.protocol.handle(input.scheme, (request) => {
-              if (resolvedInput.kind === "assets") {
+            Electron.protocol.handle(input.scheme, async (request) => {
+              const custom = input.custom();
+              if (!custom && resolvedInput.kind === "assets") {
                 return serveDesktopAssetFast({
                   request,
                   root: resolvedInput.root,
                   rootWithSep: resolvedInput.rootWithSep,
                   indexPath: resolvedInput.indexPath,
+                  local: false,
                   contentSecurityPolicy,
                   cspHeaders,
                   consumePreloadedIndexHtml,
                   consumePreloadedAsset,
                 });
               }
-              return runPromise(
-                proxyRequest(request, resolvedInput.targetOrigin, contentSecurityPolicy).pipe(
-                  Effect.catchTags({
-                    ElectronProtocolFetchError: (error) => Effect.die(error.cause),
-                  }),
-                ),
-              );
+              const source = custom ?? input;
+              const response =
+                "assetDirectory" in source
+                  ? await serveDesktopAssetFast({
+                      request,
+                      root: NodePath.resolve(source.assetDirectory),
+                      rootWithSep: NodePath.resolve(source.assetDirectory) + NodePath.sep,
+                      indexPath: NodePath.join(NodePath.resolve(source.assetDirectory), "index.html"),
+                      local: !!custom,
+                      contentSecurityPolicy,
+                      cspHeaders,
+                      consumePreloadedIndexHtml: null,
+                      consumePreloadedAsset: null,
+                    })
+                  : await runPromise(
+                      proxyRequest(request, source, DESKTOP_HOST).pipe(
+                        Effect.catchTags({
+                          ElectronProtocolFetchError: (error) =>
+                            custom
+                              ? Effect.succeed(new Response(null, { status: 502 }))
+                              : Effect.die(error.cause),
+                        }),
+                      ),
+                    );
+              if (
+                custom &&
+                !response.ok &&
+                request.method === "GET" &&
+                isDocumentRequest(request)
+              ) {
+                await response.body?.cancel().catch(() => {});
+                return new Response(unavailableHtml(custom), {
+                  status: 503,
+                  headers: {
+                    "Content-Type": "text/html; charset=utf-8",
+                    "Cache-Control": "no-store",
+                    "Content-Security-Policy": contentSecurityPolicy,
+                  },
+                });
+              }
+              if ("assetDirectory" in source) {
+                return response;
+              }
+              return withContentSecurityPolicy(response, contentSecurityPolicy);
             });
           },
           catch: (cause) => new ElectronProtocolRegistrationError({ scheme: input.scheme, cause }),

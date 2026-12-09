@@ -191,12 +191,9 @@ const decodeVcsActionTargetKey = Schema.decodeUnknownSync(
   Schema.Tuple([EnvironmentId, Schema.String]),
 );
 
-const VCS_ACTION_STATE_IDLE_TTL_MS = 15_000;
-const RUN_STACKED_ACTION_COMMAND_CACHE_LIMIT = 32;
-
 const vcsActionStateAtom = Atom.family((key: string) => {
   return Atom.make(EMPTY_VCS_ACTION_STATE).pipe(
-    Atom.setIdleTTL(VCS_ACTION_STATE_IDLE_TTL_MS),
+    Atom.keepAlive,
     Atom.withLabel(`vcs-action:${key}`),
   );
 });
@@ -492,8 +489,6 @@ export function createVcsActionManager<R, E>(
       ]);
     const existing = runStackedActionCommands.get(commandKey);
     if (existing !== undefined) {
-      runStackedActionCommands.delete(commandKey);
-      runStackedActionCommands.set(commandKey, existing);
       return existing;
     }
     const target = targetKey === null ? null : parseVcsActionTargetKey(targetKey);
@@ -520,91 +515,79 @@ export function createVcsActionManager<R, E>(
           });
         }
         const transportActionId = createVcsActionTransportId(target, input.actionId);
-        return yield* Effect.acquireUseRelease(
-          Effect.sync(() => registry.mount(stateAtom)),
-          () => {
-            registry.set(
-              stateAtom,
-              beginVcsActionState({
-                operation: "run_change_request",
-                label: RUN_ACTION_LABEL,
-                actionId: input.actionId,
-              }),
-            );
+        registry.set(
+          stateAtom,
+          beginVcsActionState({
+            operation: "run_change_request",
+            label: RUN_ACTION_LABEL,
+            actionId: input.actionId,
+          }),
+        );
 
-            const rpcInput: GitRunStackedActionInput = {
-              actionId: transportActionId,
-              cwd: target.cwd,
-              action: input.action,
-              ...(input.commitMessage ? { commitMessage: input.commitMessage } : {}),
-              ...(input.featureBranch ? { featureBranch: true } : {}),
-              ...(input.expectedBranch !== undefined
-                ? { expectedBranch: input.expectedBranch }
-                : {}),
-              ...(input.filePaths?.length ? { filePaths: [...input.filePaths] } : {}),
-              ...(input.threadId !== undefined ? { threadId: input.threadId } : {}),
-              ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
-            };
-            const clearOwnedState = Effect.sync(() => {
-              const current = registry.get(stateAtom);
-              if (current.actionId === input.actionId) {
-                registry.set(stateAtom, EMPTY_VCS_ACTION_STATE);
-              }
-            });
-            return consumeVcsActionProgress(
-              runStreamInEnvironment(
-                target.environmentId,
-                runStreamGuarded(WS_METHODS.gitRunStackedAction, rpcInput),
-              ),
-              {
-                target,
-                transportActionId,
-                actionId: input.actionId,
-                action: input.action,
-                onProgress: (event) =>
-                  Effect.sync(() => {
-                    const current = registry.get(stateAtom);
-                    if (current.actionId !== input.actionId) {
-                      return;
-                    }
-                    registry.set(stateAtom, applyVcsActionProgressEvent(current, event));
-                    if (input.onProgress !== undefined) {
-                      try {
-                        input.onProgress(event);
-                      } catch {}
-                    }
-                  }),
-              },
-            ).pipe(
-              Effect.provideService(RpcPermissionGuard, {
-                authorize: (id, method, payload) =>
-                  createCommandPermissions(runtime, method).authorize(registry, id, payload),
+        const rpcInput: GitRunStackedActionInput = {
+          actionId: transportActionId,
+          cwd: target.cwd,
+          action: input.action,
+          ...(input.commitMessage ? { commitMessage: input.commitMessage } : {}),
+          ...(input.featureBranch ? { featureBranch: true } : {}),
+          ...(input.expectedBranch !== undefined ? { expectedBranch: input.expectedBranch } : {}),
+          ...(input.filePaths?.length ? { filePaths: [...input.filePaths] } : {}),
+          ...(input.threadId !== undefined ? { threadId: input.threadId } : {}),
+          ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+        };
+        const clearOwnedState = Effect.sync(() => {
+          const current = registry.get(stateAtom);
+          if (current.actionId === input.actionId) {
+            registry.set(stateAtom, EMPTY_VCS_ACTION_STATE);
+          }
+        });
+        return yield* consumeVcsActionProgress(
+          runStreamInEnvironment(
+            target.environmentId,
+            runStreamGuarded(WS_METHODS.gitRunStackedAction, rpcInput),
+          ),
+          {
+            target,
+            transportActionId,
+            actionId: input.actionId,
+            action: input.action,
+            onProgress: (event) =>
+              Effect.sync(() => {
+                const current = registry.get(stateAtom);
+                if (current.actionId !== input.actionId) {
+                  return;
+                }
+                registry.set(stateAtom, applyVcsActionProgressEvent(current, event));
+                if (input.onProgress !== undefined) {
+                  try {
+                    input.onProgress(event);
+                  } catch {}
+                }
               }),
-              Effect.ensuring(invalidateCachedVcsRefs(registry, target)),
-              Effect.tap(() => clearOwnedState),
-              Effect.tapError((error) =>
-                Effect.sync(() => {
-                  const current = registry.get(stateAtom);
-                  if (current.actionId === input.actionId && current.isRunning) {
-                    registry.set(
-                      stateAtom,
-                      failVcsActionState("run_change_request", input.actionId, error),
-                    );
-                  }
-                }),
-              ),
-              Effect.onInterrupt(() => clearOwnedState),
-            );
           },
-          (unmount) => Effect.sync(unmount),
+        ).pipe(
+          Effect.provideService(RpcPermissionGuard, {
+            authorize: (id, method, payload) =>
+              createCommandPermissions(runtime, method).authorize(registry, id, payload),
+          }),
+          Effect.ensuring(invalidateCachedVcsRefs(registry, target)),
+          Effect.tap(() => clearOwnedState),
+          Effect.tapError((error) =>
+            Effect.sync(() => {
+              const current = registry.get(stateAtom);
+              if (current.actionId === input.actionId && current.isRunning) {
+                registry.set(
+                  stateAtom,
+                  failVcsActionState("run_change_request", input.actionId, error),
+                );
+              }
+            }),
+          ),
+          Effect.onInterrupt(() => clearOwnedState),
         );
       }),
     });
     runStackedActionCommands.set(commandKey, command);
-    if (runStackedActionCommands.size > RUN_STACKED_ACTION_COMMAND_CACHE_LIMIT) {
-      const oldest = runStackedActionCommands.keys().next();
-      if (oldest.done !== true) runStackedActionCommands.delete(oldest.value);
-    }
     return command;
   };
 
@@ -643,29 +626,24 @@ export function createVcsActionManager<R, E>(
         );
       }
       const stateAtom = vcsActionStateAtom(key);
-      const unmount = registry.mount(stateAtom);
-      try {
-        const next = beginVcsActionState(input);
-        registry.set(stateAtom, next);
-        const result = await action();
-        const current = registry.get(stateAtom);
-        if (current.actionId !== next.actionId) {
-          return result;
-        }
-        if (AsyncResult.isSuccess(result) || Cause.hasInterruptsOnly(result.cause)) {
-          registry.set(stateAtom, EMPTY_VCS_ACTION_STATE);
-        } else {
-          if (registry.get(stateAtom).actionId === next.actionId) {
-            registry.set(
-              stateAtom,
-              failVcsActionState(input.operation, next.actionId, Cause.squash(result.cause)),
-            );
-          }
-        }
+      const next = beginVcsActionState(input);
+      registry.set(stateAtom, next);
+      const result = await action();
+      const current = registry.get(stateAtom);
+      if (current.actionId !== next.actionId) {
         return result;
-      } finally {
-        unmount();
       }
+      if (AsyncResult.isSuccess(result) || Cause.hasInterruptsOnly(result.cause)) {
+        registry.set(stateAtom, EMPTY_VCS_ACTION_STATE);
+      } else {
+        if (registry.get(stateAtom).actionId === next.actionId) {
+          registry.set(
+            stateAtom,
+            failVcsActionState(input.operation, next.actionId, Cause.squash(result.cause)),
+          );
+        }
+      }
+      return result;
     },
     resetError: (
       registry: AtomRegistry.AtomRegistry,

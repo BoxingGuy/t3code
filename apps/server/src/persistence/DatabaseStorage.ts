@@ -8,7 +8,6 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -18,21 +17,11 @@ import { resolveHostCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
 import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
-import {
-  compactV8HeapNow,
-  isProviderBusyTurnsActive,
-  REAL_CLOCK_EPOCH_THRESHOLD_MS,
-  registerPostWriteCompactListener,
-} from "./idleHeapCompaction.ts";
 import { forkParked } from "../serverActivation.ts";
 
 // Bound each reclaim pass to one minute of churn.
 const RECLAIM_PAGES_PER_PASS = 1024;
-const RECLAIM_FREELIST_CHECK_STRIDE = 64;
 const COMPACTION_INTERVAL = Duration.hours(6);
-const FIRST_COMPACTION_MIN_DELAY = Duration.minutes(10);
-const POST_STARTUP_HEAP_COMPACT_DELAY = Duration.seconds(12);
-const RECLAIM_ACTIVE_INTERVAL = Duration.seconds(2);
 
 export class DatabaseStorage extends Context.Service<
   DatabaseStorage,
@@ -61,30 +50,17 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const statusRef = yield* SubscriptionRef.make<DatabaseStorageStatus | null>(null);
-  const reclaimWake = yield* Queue.sliding<void>(1);
-  let statusSubscribers = 0;
   const restart = yield* ServerRestart;
   const reclaimFiles = DatabaseMaintenance.reclaimFiles(path, config.dbPath);
-  let reclaimFailureCleared = false;
-  const readInitialReclaimFailure = yield* Effect.cached(
-    fs.readFileString(reclaimFiles.failure).pipe(
-      Effect.option,
-      Effect.map((value) => (reclaimFailureCleared ? undefined : Option.getOrUndefined(value))),
-    ),
-  );
-  const currentReclaimFailure = Effect.suspend(() =>
-    reclaimFailureCleared ? Effect.undefined : readInitialReclaimFailure,
+  let reclaimFailure = Option.getOrUndefined(
+    yield* fs.readFileString(reclaimFiles.failure).pipe(Effect.option),
   );
 
   // The notice shows host-shell quoting verbatim; desktop needs its launcher because t3 is absent from PATH.
-  // Defer resolving PATH/launcher until first status publish or reclaim request so layer build stays fast.
-  const hostCliContext = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
-  const getCompactCommand = yield* Effect.cached(
-    resolveHostCliCommand("doctor", ["--base-dir", config.baseDir]).pipe(
-      Effect.map(({ command }) => command),
-      Effect.provide(hostCliContext),
-    ),
-  );
+  const { command: compactCommand } = yield* resolveHostCliCommand("doctor", [
+    "--base-dir",
+    config.baseDir,
+  ]);
   // doctor --base-dir targets userdata, not implicit dev homes; suppress status to avoid touching the live install.
   const doctorTargetsThisDatabase =
     path.resolve(config.dbPath) ===
@@ -124,10 +100,7 @@ const make = Effect.gen(function* () {
   });
   const publishStatus = Effect.gen(function* () {
     if (!doctorTargetsThisDatabase) return;
-    const [reclaimFailure, compactCommand, { databaseBytes, reclaimableBytes, incrementalVacuum }] =
-      yield* Effect.all([currentReclaimFailure, getCompactCommand, readPages], {
-        concurrency: "unbounded",
-      });
+    const { databaseBytes, reclaimableBytes, incrementalVacuum } = yield* readPages;
     const next: DatabaseStorageStatus = {
       databaseBytes,
       reclaimableBytes,
@@ -148,15 +121,10 @@ const make = Effect.gen(function* () {
     let page = 0;
     return Effect.gen(function* () {
       if (!(yield* readLayout).incrementalVacuum) return;
-      const initial = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
-      const target = Math.min(RECLAIM_PAGES_PER_PASS, initial[0]?.freelist_count ?? 0);
-      if (target === 0) return;
       // The driver steps once per statement; incremental_vacuum frees one page per step. Yield between pages.
-      for (; page < target; page++) {
-        if (page > 0 && page % RECLAIM_FREELIST_CHECK_STRIDE === 0) {
-          const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
-          if ((free[0]?.freelist_count ?? 0) === 0) break;
-        }
+      for (; page < RECLAIM_PAGES_PER_PASS; page++) {
+        const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
+        if ((free[0]?.freelist_count ?? 0) === 0) break;
         yield* sql`PRAGMA incremental_vacuum(1)`;
         yield* Effect.yieldNow;
       }
@@ -197,105 +165,39 @@ const make = Effect.gen(function* () {
       Effect.logWarning("Orchestration history compaction failed", { cause }),
     ),
   );
-  yield* forkParked(
-    Effect.gen(function* () {
-      const lastCompactedAt = yield* fs.readFileString(compactedAtPath).pipe(
-        Effect.map(Number),
-        Effect.orElseSucceed(() => Number.NaN),
-      );
-      const intervalMs = Duration.toMillis(COMPACTION_INTERVAL);
-      const nowMs = yield* Clock.currentTimeMillis;
-      const untilDueMs = Number.isFinite(lastCompactedAt)
-        ? lastCompactedAt + intervalMs - nowMs
-        : 0;
-      const firstCompactionDelayMs = Math.min(
-        intervalMs,
-        Math.max(Duration.toMillis(FIRST_COMPACTION_MIN_DELAY), untilDueMs),
-      );
-      const postStartupCompactDelayMs = Duration.toMillis(POST_STARTUP_HEAP_COMPACT_DELAY);
-      if (
-        nowMs >= REAL_CLOCK_EPOCH_THRESHOLD_MS &&
-        firstCompactionDelayMs > postStartupCompactDelayMs
-      ) {
-        yield* Effect.sleep(POST_STARTUP_HEAP_COMPACT_DELAY);
-        yield* Effect.sync(compactV8HeapNow);
-        yield* Effect.sleep(Duration.millis(firstCompactionDelayMs - postStartupCompactDelayMs));
-      } else {
-        yield* Effect.sleep(Duration.millis(firstCompactionDelayMs));
-      }
-      yield* compact.pipe(
-        Effect.tap(() => Effect.sync(compactV8HeapNow)),
-        Effect.andThen(Effect.suspend(() => (statusSubscribers > 0 ? publishStatus : Effect.void))),
-        Effect.andThen(Queue.offer(reclaimWake, undefined)),
-        Effect.repeat(Schedule.spaced(COMPACTION_INTERVAL)),
-      );
-    }),
+  const lastCompactedAt = yield* fs.readFileString(compactedAtPath).pipe(
+    Effect.map(Number),
+    Effect.orElseSucceed(() => Number.NaN),
   );
-  yield* Effect.acquireRelease(
-    Effect.sync(() =>
-      registerPostWriteCompactListener(() => {
-        Queue.offerUnsafe(reclaimWake, undefined);
-      }),
+  const intervalMs = Duration.toMillis(COMPACTION_INTERVAL);
+  const untilDueMs = Number.isFinite(lastCompactedAt)
+    ? lastCompactedAt + intervalMs - (yield* Clock.currentTimeMillis)
+    : 0;
+  const firstCompactionDelay = Duration.millis(
+    Math.min(intervalMs, Math.max(Duration.toMillis(Duration.minutes(1)), untilDueMs)),
+  );
+
+  yield* forkParked(
+    Effect.sleep(firstCompactionDelay).pipe(
+      Effect.andThen(
+        compact.pipe(
+          Effect.andThen(publishStatus),
+          Effect.repeat(Schedule.spaced(COMPACTION_INTERVAL)),
+        ),
+      ),
     ),
-    (unregister) => Effect.sync(unregister),
   );
   yield* forkParked(
-    Effect.gen(function* () {
-      let activeReclaim = false;
-      while (true) {
-        const { incrementalVacuum } = yield* readLayout.pipe(
-          Effect.orElseSucceed(() => ({ pageSize: 0, autoVacuum: 0, incrementalVacuum: false })),
-        );
-        if (!incrementalVacuum) {
-          // Databases without incremental auto_vacuum cannot shrink online; wait for compaction.
-          yield* Queue.take(reclaimWake);
-          if (statusSubscribers > 0) {
-            yield* publishStatus;
-          }
-          continue;
-        }
-        if (activeReclaim) {
-          yield* Queue.take(reclaimWake).pipe(Effect.timeoutOption(RECLAIM_ACTIVE_INTERVAL));
-        } else {
-          // Park completely at 0 wakeups/s once free pages drain; compaction and write bursts wake it.
-          yield* Queue.take(reclaimWake);
-        }
-        if (isProviderBusyTurnsActive()) {
-          activeReclaim = false;
-          continue;
-        }
-        const freePages = yield* sql<{
-          readonly freelist_count: number;
-        }>`PRAGMA freelist_count`.pipe(
-          Effect.map((rows) => rows[0]?.freelist_count ?? 0),
-          Effect.withTracerEnabled(false),
-          Effect.orElseSucceed(() => 0),
-        );
-        if (freePages > 0) {
-          yield* reclaim;
-          if (statusSubscribers > 0) {
-            yield* publishStatus;
-          }
-          activeReclaim = freePages > RECLAIM_PAGES_PER_PASS;
-          if (!activeReclaim) {
-            yield* sql`PRAGMA shrink_memory`.pipe(Effect.withTracerEnabled(false), Effect.ignore);
-            yield* Effect.sync(compactV8HeapNow);
-          }
-        } else {
-          if (statusSubscribers > 0) {
-            yield* publishStatus;
-          }
-          // Release SQLite page caches after write-only bursts even when no freelist pages exist.
-          yield* sql`PRAGMA shrink_memory`.pipe(Effect.withTracerEnabled(false), Effect.ignore);
-          activeReclaim = false;
-        }
-      }
-    }),
+    publishStatus.pipe(
+      Effect.andThen(Effect.sleep("1 minute")),
+      Effect.andThen(
+        reclaim.pipe(Effect.andThen(publishStatus), Effect.repeat(Schedule.spaced("1 minute"))),
+      ),
+    ),
   );
 
   const requestReclaim = Effect.gen(function* () {
     if (restart === null || !doctorTargetsThisDatabase) {
-      const compactCommand = yield* getCompactCommand;
       return yield* new DatabaseReclaimError({
         reason: `Stop T3 Code on this machine, then run: ${compactCommand}`,
       });
@@ -319,8 +221,8 @@ const make = Effect.gen(function* () {
         reason: `Reclaiming needs ${formatGiB(shortfall.neededBytes)} of free disk space on this machine. ${formatGiB(shortfall.freeBytes)} is free.`,
       });
     }
-    reclaimFailureCleared = true;
     yield* fs.remove(reclaimFiles.failure, { force: true });
+    reclaimFailure = undefined;
     yield* publishStatus;
     const requestedAt = yield* Clock.currentTimeMillis;
     // One step: a request interrupted between them would repair on some unrelated later exit.
@@ -340,25 +242,9 @@ const make = Effect.gen(function* () {
     Effect.withSpan("DatabaseStorage.requestReclaim"),
   );
 
-  const status = Stream.unwrap(
-    Effect.gen(function* () {
-      yield* Effect.acquireRelease(
-        Effect.sync(() => {
-          statusSubscribers += 1;
-        }),
-        () =>
-          Effect.sync(() => {
-            statusSubscribers = Math.max(0, statusSubscribers - 1);
-          }),
-      );
-      yield* publishStatus;
-      return SubscriptionRef.changes(statusRef);
-    }),
-  );
-
   return DatabaseStorage.of({
     reclaim,
-    status,
+    status: SubscriptionRef.changes(statusRef),
     requestReclaim,
   });
 });

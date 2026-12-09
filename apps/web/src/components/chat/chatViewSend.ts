@@ -54,33 +54,9 @@ import { formatInlineContextReference } from "../../lib/composerContextReference
 
 // Kept per route so a send in flight, and the multiple-model selections, survive
 // ChatView remounting while the user navigates.
-const MAX_DRAFT_FANOUT_SELECTIONS = 16;
-const draftFanoutSelectionsByRouteKey = new Map<string, ReadonlyArray<ModelSelection>>();
-
-function rememberDraftFanoutSelections(
-  routeKey: string,
-  value: ReadonlyArray<ModelSelection> | null,
-): void {
-  draftFanoutSelectionsByRouteKey.delete(routeKey);
-  if (value === null) return;
-  draftFanoutSelectionsByRouteKey.set(routeKey, value);
-  while (draftFanoutSelectionsByRouteKey.size > MAX_DRAFT_FANOUT_SELECTIONS) {
-    const oldestKey = draftFanoutSelectionsByRouteKey.keys().next().value;
-    if (oldestKey === undefined) break;
-    draftFanoutSelectionsByRouteKey.delete(oldestKey);
-  }
-}
-
-export const draftFanoutSelectionsAtom = Atom.family((routeKey: string) =>
-  Atom.writable<ReadonlyArray<ModelSelection> | null, ReadonlyArray<ModelSelection> | null>(
-    () => draftFanoutSelectionsByRouteKey.get(routeKey) ?? null,
-    (ctx, value) => {
-      rememberDraftFanoutSelections(routeKey, value);
-      ctx.setSelf(value);
-    },
-  ).pipe(Atom.setIdleTTL(3_000)),
+export const draftFanoutSelectionsAtom = Atom.family((_routeKey: string) =>
+  Atom.make<ReadonlyArray<ModelSelection> | null>(null).pipe(Atom.keepAlive),
 );
-const MAX_IDLE_DRAFT_SEND_STATES = 8;
 const draftSendStateByRouteKey = new Map<
   string,
   {
@@ -90,20 +66,9 @@ const draftSendStateByRouteKey = new Map<
 >();
 export function draftSendState(routeKey: string) {
   let state = draftSendStateByRouteKey.get(routeKey);
-  if (state) {
-    draftSendStateByRouteKey.delete(routeKey);
+  if (!state) {
+    state = { sendInFlight: { current: false }, uncertainSubmissions: { current: new Map() } };
     draftSendStateByRouteKey.set(routeKey, state);
-    return state;
-  }
-  state = { sendInFlight: { current: false }, uncertainSubmissions: { current: new Map() } };
-  draftSendStateByRouteKey.set(routeKey, state);
-  if (draftSendStateByRouteKey.size > MAX_IDLE_DRAFT_SEND_STATES) {
-    for (const [key, entry] of draftSendStateByRouteKey) {
-      if (draftSendStateByRouteKey.size <= MAX_IDLE_DRAFT_SEND_STATES) break;
-      if (key === routeKey) continue;
-      if (entry.sendInFlight.current || entry.uncertainSubmissions.current.size > 0) continue;
-      draftSendStateByRouteKey.delete(key);
-    }
   }
   return state;
 }

@@ -49,7 +49,6 @@ import { msSinceLastComposerKeystroke } from "~/lib/composerTypingPriority";
 import { observeResize } from "~/lib/observeResize";
 import { preserveReadingPosition } from "~/lib/preserveReadingPosition";
 import { useStableCallback } from "~/hooks/useStableCallback";
-import { noteOptimisticNavigationInput } from "../optimisticThreadNavigation";
 
 const NOOP_USE_ARTIFACT_TEMPLATE = () => {};
 const EMPTY_PENDING_APPROVALS: ReadonlyArray<PendingApproval> = [];
@@ -173,7 +172,6 @@ import {
 } from "./timelineViewport";
 import { useThreadFindPositionReader } from "./useThreadFindPositionReader";
 import { ThreadActivityAnnouncer } from "./ThreadActivityAnnouncer";
-import { registerRendererPreCompactCleanupListener } from "../../lib/rendererIdleHeapCompaction";
 import { useIncrementalTimelineRows, useStableHandoffRuns, useStableRows } from "./useTimelineRows";
 import { useClientSettings } from "../../hooks/useSettings";
 import { useAtomValue } from "@effect/atom-react";
@@ -295,20 +293,11 @@ const INITIAL_TAIL_TOP_IMMEDIATE_EXPAND_PX = 200;
 const INITIAL_TAIL_TOP_PREFETCH_PX = 900;
 const INITIAL_TAIL_NOOP_CACHE_KEY = "\u0000initial-tail-noop";
 const MAX_FULL_TIMELINE_ROWS_CACHE = 4;
-const PRE_COMPACT_FULL_TIMELINE_ROWS_CACHE = 2;
 
 const fullTimelineRowsCache = new Map<
   string,
   { readonly input: MessagesTimelineRowsInput; readonly rows: MessagesTimelineRow[] }
 >();
-
-registerRendererPreCompactCleanupListener(() => {
-  while (fullTimelineRowsCache.size > PRE_COMPACT_FULL_TIMELINE_ROWS_CACHE) {
-    const oldest = fullTimelineRowsCache.keys().next().value;
-    if (oldest === undefined) break;
-    fullTimelineRowsCache.delete(oldest);
-  }
-});
 
 function peekFullTimelineRowsCache(
   key: string,
@@ -639,7 +628,7 @@ interface MessagesTimelineProps {
     citation: AssistantCitation,
     sourceAnchor: AssistantCitationSourceAnchor,
   ) => boolean;
-  onAskAssistantTextInSideChat?: (citation: AssistantCitation) => void;
+  onAskAssistantTextInSideChat?: (citation: AssistantCitation) => boolean;
   onReplyToResponse?: TimelineRowSharedState["onReplyToResponse"];
   isWorking: boolean;
   /** The thread is catching up from a cached copy, whose working state may be stale. */
@@ -1437,7 +1426,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
       ? EMPTY_HANDOFF_RUNS
       : runsProp,
   );
-  const minimapSourceRows = useInitialTailWindow ? (cachedFullRows?.rows ?? null) : rows;
+  const minimapSourceRows = useInitialTailWindow ? (cachedFullRows?.rows ?? rows) : rows;
   const tailRowOffset =
     useInitialTailWindow && cachedFullRows !== null
       ? Math.max(0, cachedFullRows.rows.length - rows.length)
@@ -2480,7 +2469,6 @@ const ConversationTimeline = memo(function ConversationTimeline({
         typeof performance !== "undefined" && typeof performance.now === "function"
           ? performance.now()
           : Date.now();
-      noteOptimisticNavigationInput();
     };
     if (scrollNode) {
       scrollNode.addEventListener("wheel", recordScrollInput, { passive: true });
@@ -2749,15 +2737,6 @@ const ConversationTimeline = memo(function ConversationTimeline({
     );
   }
 
-  let hasStreamingTailRow = false;
-  for (let index = rows.length - 1; index >= Math.max(0, rows.length - 4); index -= 1) {
-    const row = rows[index];
-    if (row?.kind === "message" && row.message.streaming) {
-      hasStreamingTailRow = true;
-      break;
-    }
-  }
-
   return (
     <TooltipProvider>
       <MarkdownFindContext value={findActive}>
@@ -2766,6 +2745,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
             ref={attachTimelineViewportElement}
             className="relative h-full min-h-0"
             data-assistant-citation-viewport="true"
+            // Scopes the find ::highlight rules in index.css to a timeline that is searching.
+            data-thread-find-highlights={findActive ? "" : undefined}
           >
             {(onCiteAssistantText || onAskAssistantTextInSideChat || readFromHere) &&
             citationThreadRef ? (
@@ -2809,7 +2790,6 @@ const ConversationTimeline = memo(function ConversationTimeline({
                         !syncing &&
                         !prefersReducedMotion &&
                         !isSettlingList &&
-                        !hasStreamingTailRow &&
                         msSinceLastComposerKeystroke() >= 300
                       ? TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH
                       : TIMELINE_MAINTAIN_SCROLL_AT_END
@@ -2943,8 +2923,10 @@ function useSelectedTimelineRowIds(viewport: HTMLElement | null) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to document selectionchange to track which timeline rows a native selection covers
   useEffect(() => {
     if (!viewport) return;
+    // A thread pop-out shows the timeline in another window than the one running this code.
+    const viewportDocument = viewport.ownerDocument;
     const update = () => {
-      const selection = document.getSelection();
+      const selection = viewportDocument.getSelection();
       const range =
         selection && !selection.isCollapsed && selection.rangeCount > 0
           ? selection.getRangeAt(0)
@@ -2960,9 +2942,9 @@ function useSelectedTimelineRowIds(viewport: HTMLElement | null) {
         current.length === next.length && current.every((id, i) => id === next[i]) ? current : next,
       );
     };
-    document.addEventListener("selectionchange", update);
+    viewportDocument.addEventListener("selectionchange", update);
     return () => {
-      document.removeEventListener("selectionchange", update);
+      viewportDocument.removeEventListener("selectionchange", update);
       setRowIds([]);
     };
   }, [viewport]);

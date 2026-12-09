@@ -5,9 +5,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
-import * as DesktopIdleHeapCompaction from "../app/desktopIdleHeapCompaction.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
-import * as IpcChannels from "./channels.ts";
 
 export interface DesktopIpcInvokeEvent {
   readonly sender: { readonly id: number };
@@ -122,9 +120,7 @@ export const make = (
                   if (!(yield* isTrustedSender(event))) {
                     return yield* new DesktopIpcUntrustedSenderError({ channel });
                   }
-                  const result = yield* handler(raw, event);
-                  DesktopIdleHeapCompaction.noteMainIpcActivity();
-                  return result;
+                  return yield* handler(raw, event);
                 }).pipe(Effect.annotateLogs({ channel }), Effect.withSpan("desktop.ipc.invoke")),
               ),
             );
@@ -188,36 +184,15 @@ export const layer = (ipcMain: DesktopIpcMain) =>
     DesktopIpc,
     Effect.gen(function* () {
       const electronWindow = yield* ElectronWindow.ElectronWindow;
-      const isTrustedSender: DesktopIpcSenderGuard = (event) =>
+      return make(ipcMain, (event) =>
         Effect.map(
           electronWindow.main,
           (main) =>
             Option.isSome(main) &&
             main.value.webContents.id === event.sender.id &&
             main.value.webContents.mainFrame === event.senderFrame,
-        );
-      const context = yield* Effect.context<never>();
-      const runPromise = Effect.runPromiseWith(context);
-      yield* Effect.acquireRelease(
-        Effect.sync(() => {
-          ipcMain.removeAllListeners(IpcChannels.DESKTOP_IDLE_COMPACT_CHANNEL);
-          ipcMain.on(IpcChannels.DESKTOP_IDLE_COMPACT_CHANNEL, (event) => {
-            void runPromise(isTrustedSender(event)).then(
-              (trusted) => {
-                if (trusted) {
-                  DesktopIdleHeapCompaction.scheduleMainIdleHeapCompaction(1_000);
-                }
-              },
-              () => {},
-            );
-          });
-        }),
-        () =>
-          Effect.sync(() => {
-            ipcMain.removeAllListeners(IpcChannels.DESKTOP_IDLE_COMPACT_CHANNEL);
-          }),
+        ),
       );
-      return make(ipcMain, isTrustedSender);
     }),
   );
 

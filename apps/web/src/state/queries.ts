@@ -295,7 +295,7 @@ export function usePaginatedBranches(target: VcsRefTarget, resolve: MessageResol
     readonly sourceKey: string;
     readonly results: typeof results;
     readonly data: VcsListRefsResult;
-  } | null>(() => (data !== null && sourceKey !== null ? { sourceKey, results, data } : null));
+  } | null>(null);
   if (data !== null && sourceKey !== null && settled?.results !== results) {
     setSettled({ sourceKey, results, data });
   }

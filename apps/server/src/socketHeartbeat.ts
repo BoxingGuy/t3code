@@ -1,8 +1,6 @@
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
-import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as Socket from "effect/socket/Socket";
 
 // Reverse proxies close a socket after 60 seconds without upstream bytes
@@ -14,65 +12,11 @@ export const SOCKET_HEARTBEAT_FRAME = '{"_tag":"Pong"}';
 
 const SOCKET_HEARTBEAT_INTERVAL_NANOS = Duration.toNanosUnsafe(SOCKET_HEARTBEAT_INTERVAL);
 
-function isLoopbackIp(address: string): boolean {
-  const normalized = address
-    .trim()
-    .toLowerCase()
-    .replace(/^::ffff:/, "");
-  return normalized === "::1" || /^127(?:\.\d{1,3}){3}$/.test(normalized);
-}
-
-function readRemoteAddress(source: unknown): string | undefined {
-  if (!source || typeof source !== "object") return undefined;
-  const candidate = source as {
-    readonly remoteAddress?: string | null;
-    readonly socket?: { readonly remoteAddress?: string | null };
-  };
-  return candidate.socket?.remoteAddress ?? candidate.remoteAddress ?? undefined;
-}
-
-/**
- * Direct primary loopback sockets that opt in via `t3LocalDirect=1` (and have no reverse-proxy
- * forwarding headers) do not need 20s idle Pongs. SSH-tunneled loopback connections omit this
- * flag so both ends keep liveness detection across network drops and sleep/wake.
- */
-function isDirectLocalPrimaryLoopbackRequest(
-  request: HttpServerRequest.HttpServerRequest,
-): boolean {
-  const remoteAddress = readRemoteAddress(request.source);
-  if (remoteAddress === undefined || !isLoopbackIp(remoteAddress)) return false;
-  if (
-    request.headers["x-forwarded-for"] !== undefined ||
-    request.headers["forwarded"] !== undefined ||
-    request.headers["cf-connecting-ip"] !== undefined ||
-    request.headers["x-real-ip"] !== undefined
-  ) {
-    return false;
-  }
-  const queryIndex = request.url.indexOf("?");
-  if (queryIndex === -1) return false;
-  return new URLSearchParams(request.url.slice(queryIndex + 1)).get("t3LocalDirect") === "1";
-}
-
 /** Server side: writes a heartbeat frame after an idle interval for as long as the writer is open. */
-export function withSocketHeartbeat(
-  socket: Socket.Socket,
-  request?: HttpServerRequest.HttpServerRequest,
-): Socket.Socket {
-  if (request !== undefined && isDirectLocalPrimaryLoopbackRequest(request)) {
-    return socket;
-  }
+export function withSocketHeartbeat(socket: Socket.Socket): Socket.Socket {
   return Socket.make({
     reader: socket.reader,
     writer: Effect.gen(function* () {
-      const ambientRequest = yield* Effect.serviceOption(HttpServerRequest.HttpServerRequest);
-      if (
-        Option.isSome(ambientRequest) &&
-        isDirectLocalPrimaryLoopbackRequest(ambientRequest.value)
-      ) {
-        return yield* socket.writer;
-      }
-
       const clock = yield* Clock.Clock;
       const writer = yield* socket.writer;
       let lastWriteNanos = clock.monotonicTimeNanosUnsafe();

@@ -15,7 +15,6 @@ import * as Cache from "effect/Cache";
 import type * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as Deferred from "effect/Deferred";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -42,84 +41,6 @@ const ROOT_CHECKPOINT_SCOPE_NAME = "root";
 const BASELINE_CAPTURE_BUDGET = "5 seconds";
 // Git processes are already capped server-wide; this keeps one thread from taking every slot.
 const REPOSITORY_SCOPE_CONCURRENCY = 6;
-
-const FRESH_CLEAN_WORKTREE_TTL_MS = 60_000;
-const MAX_FRESH_CLEAN_WORKTREES = 128;
-
-interface FreshCleanWorktreeRecord {
-  readonly headSha: string | null;
-  readonly singleRepo: boolean;
-  readonly recordedAtMs: number;
-  consumed: boolean;
-}
-
-const freshCleanWorktrees = new Map<string, FreshCleanWorktreeRecord>();
-
-function normalizeFreshWorktreeKey(cwd: string): string {
-  return cwd.length > 1 ? cwd.replace(/[/\\]+$/, "") : cwd;
-}
-
-/**
- * Notes a brand-new, clean worktree whose base commit SHA is already known so its ordinal-0
- * baseline can write the checkpoint ref directly from `headSha` without walking the worktree.
- */
-export function markFreshCleanWorktree(
-  cwd: string,
-  headSha: string | null,
-  options?: { readonly singleRepo?: boolean },
-): void {
-  const key = normalizeFreshWorktreeKey(cwd);
-  freshCleanWorktrees.delete(key);
-  freshCleanWorktrees.set(key, {
-    headSha,
-    singleRepo: options?.singleRepo === true,
-    recordedAtMs: performance.now(),
-    consumed: false,
-  });
-  while (freshCleanWorktrees.size > MAX_FRESH_CLEAN_WORKTREES) {
-    const oldest = freshCleanWorktrees.keys().next().value;
-    if (oldest === undefined) break;
-    freshCleanWorktrees.delete(oldest);
-  }
-}
-
-export function isFreshCleanWorktree(cwd: string | undefined): boolean {
-  if (typeof cwd !== "string") return false;
-  const key = normalizeFreshWorktreeKey(cwd);
-  const record = freshCleanWorktrees.get(key);
-  if (record === undefined) return false;
-  if (performance.now() - record.recordedAtMs > FRESH_CLEAN_WORKTREE_TTL_MS) {
-    freshCleanWorktrees.delete(key);
-    return false;
-  }
-  return record.headSha !== null;
-}
-
-function isFreshCleanSingleRepoWorktree(cwd: string | undefined): boolean {
-  if (typeof cwd !== "string") return false;
-  const key = normalizeFreshWorktreeKey(cwd);
-  const record = freshCleanWorktrees.get(key);
-  if (record === undefined) return false;
-  if (performance.now() - record.recordedAtMs > FRESH_CLEAN_WORKTREE_TTL_MS) {
-    freshCleanWorktrees.delete(key);
-    return false;
-  }
-  return !record.consumed && record.singleRepo && record.headSha !== null;
-}
-
-function consumeFreshCleanWorktree(cwd: string | undefined): FreshCleanWorktreeRecord | undefined {
-  if (typeof cwd !== "string") return undefined;
-  const key = normalizeFreshWorktreeKey(cwd);
-  const record = freshCleanWorktrees.get(key);
-  if (record === undefined) return undefined;
-  if (performance.now() - record.recordedAtMs > FRESH_CLEAN_WORKTREE_TTL_MS) {
-    freshCleanWorktrees.delete(key);
-    return undefined;
-  }
-  if (record.consumed) return undefined;
-  record.consumed = true;
-  return record;
-}
 
 export class CheckpointRootScopePrepareError extends Schema.TaggedError<CheckpointRootScopePrepareError>()(
   "CheckpointRootScopePrepareError",
@@ -556,21 +477,6 @@ export const layer: Layer.Layer<
       repositoryStates.set(scopeId, { ...state, seenAt });
     });
 
-    const pendingBaselines = new Map<string, Set<Deferred.Deferred<void>>>();
-    const pendingBaselineKey = (scopeId: CheckpointScopeId, ordinalWithinScope: number) =>
-      `${scopeId}:${ordinalWithinScope}`;
-    const awaitPendingBaseline = Effect.fnUntraced(function* (
-      scopeId: CheckpointScopeId,
-      ordinalWithinScope: number,
-    ) {
-      const key = pendingBaselineKey(scopeId, ordinalWithinScope);
-      while (true) {
-        const waiters = pendingBaselines.get(key);
-        if (waiters === undefined || waiters.size === 0) return;
-        yield* Effect.forEach(Array.from(waiters), Deferred.await, { discard: true });
-      }
-    });
-
     const skipBaselineAfterRepeatedTimeouts = Effect.fnUntraced(function* (input: {
       readonly scope: OrchestrationV2CheckpointScope;
       readonly ordinalWithinScope: number;
@@ -593,42 +499,14 @@ export const layer: Layer.Layer<
       withWorkspaceLock(
         input.scope.cwd,
         Effect.gen(function* () {
-          const checkpointRef = yield* checkpointRefFor({
-            scopeId: input.scope.id,
-            ordinalWithinScope: input.ordinalWithinScope,
-          });
-          // Fast-path: a freshly claimed clean standby worktree is already verified as a Git
-          // repository on a known immutable headSha; write the lightweight HEAD checkpoint ref
-          // directly so turn startup skips worktree indexing while remaining crash-durable.
-          const freshClean =
-            input.ordinalWithinScope === 0 &&
-            input.sourceOrdinalWithinScope === undefined &&
-            input.excludePaths === undefined
-              ? consumeFreshCleanWorktree(input.scope.cwd)
-              : undefined;
-          if (freshClean !== undefined && freshClean.headSha !== null) {
-            const seenAt = Math.floor((yield* Clock.currentTimeMillis) / 1000);
-            const capturedHead = yield* checkpointStore
-              .captureHeadCheckpoint({
-                cwd: input.scope.cwd,
-                checkpointRef,
-                head: freshClean.headSha,
-                seenAt,
-              })
-              .pipe(
-                Effect.timeout(BASELINE_CAPTURE_BUDGET),
-                Effect.as(true),
-                Effect.orElseSucceed(() => false),
-              );
-            if (capturedHead) {
-              return;
-            }
-          }
-
           if (!(yield* checkpointStore.isGitRepository(input.scope.cwd))) {
             return;
           }
 
+          const checkpointRef = yield* checkpointRefFor({
+            scopeId: input.scope.id,
+            ordinalWithinScope: input.ordinalWithinScope,
+          });
           const exists = yield* checkpointStore.hasCheckpointRef({
             cwd: input.scope.cwd,
             checkpointRef,
@@ -636,19 +514,15 @@ export const layer: Layer.Layer<
           if (exists) {
             return;
           }
-          const sourceCheckpointRef =
-            input.sourceOrdinalWithinScope === undefined
-              ? undefined
-              : yield* checkpointRefFor({
-                  scopeId: input.scope.id,
-                  ordinalWithinScope: input.sourceOrdinalWithinScope,
-                });
           const copied =
-            sourceCheckpointRef !== undefined &&
+            input.sourceOrdinalWithinScope !== undefined &&
             (yield* checkpointStore
               .copyCheckpointRef({
                 cwd: input.scope.cwd,
-                fromCheckpointRef: sourceCheckpointRef,
+                fromCheckpointRef: yield* checkpointRefFor({
+                  scopeId: input.scope.id,
+                  ordinalWithinScope: input.sourceOrdinalWithinScope,
+                }),
                 toCheckpointRef: checkpointRef,
               })
               .pipe(
@@ -729,72 +603,63 @@ export const layer: Layer.Layer<
       );
 
     const materializeBaselineCheckpoint: CheckpointServiceV2Shape["materializeBaselineCheckpoint"] =
-      Effect.fn("CheckpointService.materializeBaselineCheckpoint")(
-        function* (input) {
-          if (input.forceMissing !== true) {
-            yield* awaitPendingBaseline(input.scope.id, input.ordinalWithinScope);
-          }
-          return yield* withWorkspaceLock(
-            input.scope.cwd,
-            Effect.gen(function* () {
-              const checkpointRef = yield* checkpointRefFor({
-                scopeId: input.scope.id,
-                ordinalWithinScope: input.ordinalWithinScope,
-              });
-              const checkpointId = yield* checkpointIdForScopeOrdinal(idAllocator, {
-                scopeId: input.scope.id,
-                ordinalWithinScope: input.ordinalWithinScope,
-              });
-              const repository =
-                input.forceMissing === true ? "missing" : yield* probeRepository(input.scope);
-              const status: OrchestrationV2Checkpoint["status"] =
-                repository === "repository"
-                  ? yield* checkpointStore
-                      .hasCheckpointRef({
-                        cwd: input.scope.cwd,
-                        checkpointRef,
-                      })
-                      .pipe(
-                        Effect.map((exists) =>
-                          exists ? ("ready" as const) : ("missing" as const),
-                        ),
-                        Effect.catch((cause) =>
-                          Effect.logWarning("orchestration V2 baseline ref lookup failed", {
-                            scopeId: input.scope.id,
-                            checkpointRef,
-                            cause: String(cause),
-                          }).pipe(Effect.as("error" as const)),
-                        ),
-                      )
-                  : repository;
-              return makeCheckpoint({
-                id: checkpointId,
-                scope: input.scope,
-                runId: null,
-                nodeId: input.nodeId,
-                parentCheckpointId: null,
-                ordinalWithinScope: input.ordinalWithinScope,
-                appRunOrdinal: null,
-                ref: checkpointRef,
-                status,
-                files: [],
-                capturedAt: input.capturedAt,
-              });
-            }),
-          );
-        },
-        (effect, input) =>
+      (input) =>
+        withWorkspaceLock(
+          input.scope.cwd,
+          Effect.gen(function* () {
+            const checkpointRef = yield* checkpointRefFor({
+              scopeId: input.scope.id,
+              ordinalWithinScope: input.ordinalWithinScope,
+            });
+            const checkpointId = yield* checkpointIdForScopeOrdinal(idAllocator, {
+              scopeId: input.scope.id,
+              ordinalWithinScope: input.ordinalWithinScope,
+            });
+            const repository =
+              input.forceMissing === true ? "missing" : yield* probeRepository(input.scope);
+            const status =
+              repository === "repository"
+                ? yield* checkpointStore
+                    .hasCheckpointRef({
+                      cwd: input.scope.cwd,
+                      checkpointRef,
+                    })
+                    .pipe(
+                      Effect.map((exists) => (exists ? ("ready" as const) : ("missing" as const))),
+                      Effect.catch((cause) =>
+                        Effect.logWarning("orchestration V2 baseline ref lookup failed", {
+                          scopeId: input.scope.id,
+                          checkpointRef,
+                          cause: String(cause),
+                        }).pipe(Effect.as("error" as const)),
+                      ),
+                    )
+                : repository;
+            return makeCheckpoint({
+              id: checkpointId,
+              scope: input.scope,
+              runId: null,
+              nodeId: input.nodeId,
+              parentCheckpointId: null,
+              ordinalWithinScope: input.ordinalWithinScope,
+              appRunOrdinal: null,
+              ref: checkpointRef,
+              status,
+              files: [],
+              capturedAt: input.capturedAt,
+            });
+          }),
+        ).pipe(
           Effect.mapError(
-            effect,
             (cause) =>
               new CheckpointCaptureError({
                 scopeId: input.scope.id,
                 cause,
               }),
           ),
-      );
+        );
 
-    const captureSummarizedLocked = (
+    const captureSummarized = (
       input: Parameters<CheckpointServiceV2Shape["capture"]>[0] & {
         /** The commit a clean folder matches, which then needs no staging to snapshot. */
         readonly cleanHead?: string;
@@ -1003,12 +868,6 @@ export const layer: Layer.Layer<
             }),
         ),
       );
-
-    const captureSummarized = (input: Parameters<typeof captureSummarizedLocked>[0]) =>
-      (input.ordinalWithinScope > 0 && input.forceMissing !== true
-        ? awaitPendingBaseline(input.scope.id, input.ordinalWithinScope - 1)
-        : Effect.void
-      ).pipe(Effect.andThen(captureSummarizedLocked(input)));
 
     const capture = (input: Parameters<typeof captureSummarized>[0]) =>
       captureSummarized(input).pipe(Effect.map((captured) => captured.checkpoint));
@@ -1337,60 +1196,32 @@ export const layer: Layer.Layer<
         );
       });
 
-    const captureBaseline: CheckpointServiceV2Shape["captureBaseline"] = (input) =>
-      Effect.suspend(() => {
-        const key = pendingBaselineKey(input.scope.id, input.ordinalWithinScope);
-        const done = Deferred.makeUnsafe<void>();
-        let waiters = pendingBaselines.get(key);
-        if (waiters === undefined) {
-          waiters = new Set();
-          pendingBaselines.set(key, waiters);
-        }
-        waiters.add(done);
-        return Effect.gen(function* () {
-          // A freshly claimed single-repo standby worktree was already verified to have no tracked
-          // nested repositories or submodules, so skip repositoryScopes discovery on ordinal 0.
-          const skipRepositoryDiscovery =
-            input.ordinalWithinScope === 0 &&
-            input.sourceOrdinalWithinScope === undefined &&
-            isFreshCleanSingleRepoWorktree(input.scope.cwd);
-          const repositories =
-            input.thread === undefined || skipRepositoryDiscovery
-              ? []
-              : yield* repositoryScopes({ rootScope: input.scope, ...input.thread });
-          if (repositories.length === 0) {
-            return yield* captureScopeBaseline({ ...input, excludePaths: undefined });
-          }
-          const nested = yield* resolveNestedScopePaths([input.scope, ...repositories]);
-          // Side by side, so the repositories add no wait of their own; the thread folder's failure
-          // is still the caller's to report once they have had their turn.
-          const [root] = yield* Effect.all(
-            [
-              Effect.exit(
-                captureScopeBaseline({ ...input, excludePaths: nested.get(input.scope.id) }),
-              ),
-              captureRepositoryBaselines({
-                scopes: repositories,
-                ordinalWithinScope: input.ordinalWithinScope,
-                nested,
-              }),
-            ],
-            { concurrency: 2 },
-          );
-          if (Exit.isFailure(root)) return yield* Effect.failCause(root.cause);
-        }).pipe(
-          Effect.withSpan("CheckpointService.captureBaseline"),
-          Effect.ensuring(
-            Effect.sync(() => {
-              const current = pendingBaselines.get(key);
-              current?.delete(done);
-              if (current !== undefined && current.size === 0) {
-                pendingBaselines.delete(key);
-              }
-            }).pipe(Effect.andThen(Deferred.done(done, Exit.void))),
-          ),
-        );
-      });
+    const captureBaseline: CheckpointServiceV2Shape["captureBaseline"] = Effect.fn(
+      "CheckpointService.captureBaseline",
+    )(function* (input) {
+      const repositories =
+        input.thread === undefined
+          ? []
+          : yield* repositoryScopes({ rootScope: input.scope, ...input.thread });
+      if (repositories.length === 0) {
+        return yield* captureScopeBaseline({ ...input, excludePaths: undefined });
+      }
+      const nested = yield* resolveNestedScopePaths([input.scope, ...repositories]);
+      // Side by side, so the repositories add no wait of their own; the thread folder's failure
+      // is still the caller's to report once they have had their turn.
+      const [root] = yield* Effect.all(
+        [
+          Effect.exit(captureScopeBaseline({ ...input, excludePaths: nested.get(input.scope.id) })),
+          captureRepositoryBaselines({
+            scopes: repositories,
+            ordinalWithinScope: input.ordinalWithinScope,
+            nested,
+          }),
+        ],
+        { concurrency: 2 },
+      );
+      if (Exit.isFailure(root)) return yield* Effect.failCause(root.cause);
+    });
 
     const deleteStaleRefs: CheckpointServiceV2Shape["deleteStaleRefs"] = (input) =>
       withWorkspaceLock(

@@ -22,7 +22,6 @@ import * as Layer from "effect/Layer";
 import * as LayerMap from "effect/LayerMap";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as RcMap from "effect/RcMap";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
@@ -42,17 +41,9 @@ import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { type IgnoreDecision, type IgnoreFile, parseIgnoreFile } from "./IgnorePatterns.ts";
 
-// fff-node's native library stays external and is loaded lazily on first index creation
-// so idle servers that never run workspace search do not pay its native addon memory at startup.
+// fff-node's native library stays external; single-executables require disk packages instead of importing them.
 const requireForFff = NodeModule.createRequire(import.meta.url);
-let cachedFileFinder: (typeof import("@ff-labs/fff-node"))["FileFinder"] | undefined;
-function getFileFinder(): (typeof import("@ff-labs/fff-node"))["FileFinder"] {
-  if (cachedFileFinder === undefined) {
-    cachedFileFinder = (requireForFff("@ff-labs/fff-node") as typeof import("@ff-labs/fff-node"))
-      .FileFinder;
-  }
-  return cachedFileFinder;
-}
+const { FileFinder } = requireForFff("@ff-labs/fff-node") as typeof import("@ff-labs/fff-node");
 
 // A glob intersects existing extension constraints; fff ORs bare `*.ext` constraints together.
 const IMAGE_SEARCH_CONSTRAINT = `**/*.{${PROJECT_FAVICON_EXTENSIONS.map((extension) =>
@@ -67,8 +58,7 @@ const WORKSPACE_INDEX_PAGE_SIZE = WORKSPACE_INDEX_MAX_ENTRIES + 2;
 const WORKSPACE_INDEX_SCAN_TIMEOUT = "15 seconds";
 const WORKSPACE_INDEX_SCAN_TIMEOUT_MS = 15_000;
 const PASSIVE_REFRESH_INTERVAL_MS = 60_000;
-export const WORKSPACE_INDEX_IDLE_TTL = "5 minutes";
-const WORKSPACE_INDEX_MAX_CACHED = 4;
+export const WORKSPACE_INDEX_IDLE_TTL = "15 minutes";
 const CONTENT_SEARCH_TIME_BUDGET_MS = 250;
 const CONTENT_SEARCH_MAX_MATCHES_PER_FILE = 100;
 const GIT_GREP_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
@@ -320,6 +310,19 @@ function foldAsciiAndCapitals(query: string): string {
 
 const ASCII_WORD = /^\w+$/;
 const BARE_WORD = /^[\p{Letter}\p{Mark}\p{Number}_]+$/u;
+const REGEX_ASSERTIONS_ONLY = /^(?:[$^]|\\[AbBz])*$/;
+const REGEX_WORD_BRANCH = /^(?:[\p{Letter}\p{Mark}\p{Number}_]\+?)+$/u;
+
+function simplifyWholeWordRegex(query: string): string | undefined {
+  const branches = query.split("|").filter((branch) => !REGEX_ASSERTIONS_ONLY.test(branch));
+  if (branches.length > 1 && branches.every((branch) => BARE_WORD.test(branch))) {
+    // fff picks the first alternative before the whole-word filter can reject a prefix.
+    return branches.sort((left, right) => right.length - left.length).join("|");
+  }
+  return branches.every((branch) => REGEX_WORD_BRANCH.test(branch))
+    ? branches.join("|")
+    : undefined;
+}
 
 // fff's regexes search bytes and have no lookaround, so the edges of a non-ASCII word are spelled
 // out: the line's edge, a character that is not a word character, or bytes that are not UTF-8.
@@ -393,9 +396,10 @@ function buildWholeWordPrefilter(
   return { pattern, word: new RegExp(word, "gu"), exact: pattern };
 }
 
-// A regex hit is a whole word when each edge is the line's edge, a word boundary, or a
-// non-word character on both sides, as `isWholeWordRange` takes it.
-function buildWholeWordRegex(searchQuery: string): string {
+// Patterns that only match word characters need the exact outer boundaries. Other patterns can
+// match punctuation at either edge, so include the native boundary assertion for those matches.
+function buildWholeWordRegex(searchQuery: string, wordOnly: boolean): string {
+  if (wordOnly) return `${WORD_START}(?:${searchQuery})${WORD_END}`;
   return `(?:(?u:\\b)|${WORD_START})(?:${searchQuery})(?:(?u:\\b)|${WORD_END})`;
 }
 
@@ -969,7 +973,7 @@ const createFinder = Effect.fn("WorkspaceSearchIndex.createFinder")(function* (
 ) {
   const result = yield* Effect.try({
     try: () =>
-      getFileFinder().create({
+      FileFinder.create({
         basePath: cwd,
         disableMmapCache: true,
         // Content indexing costs CPU/memory; path-only consumers use the lightweight index.
@@ -1800,6 +1804,9 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   const searchContents: WorkspaceSearchIndex["Service"]["searchContents"] = Effect.fn(
     "WorkspaceSearchIndex.searchContents",
   )(function* (input) {
+    const wordRegex =
+      input.wholeWord && input.useRegex ? simplifyWholeWordRegex(input.query) : undefined;
+    if (wordRegex === "") return { matches: [], truncated: false };
     // Path reads subscribe through the symlink scan; content reads never reach it.
     yield* ensureWatching();
     yield* reloadIgnoredPaths(true);
@@ -1824,7 +1831,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     const wholeWordPrefilter = buildWholeWordPrefilter(input);
     let { searchQuery, regexMode } = wholeWordPrefilter
       ? { searchQuery: wholeWordPrefilter.pattern, regexMode: true }
-      : buildContentSearchQuery(input);
+      : buildContentSearchQuery(wordRegex === undefined ? input : { ...input, query: wordRegex });
     const deadline = performance.now() + CONTENT_SEARCH_TIME_BUDGET_MS;
     // Wrapping makes some invalid regexes valid (`a)|(b`), so fff compiles the regex as typed first.
     // It reports an invalid one whenever it returns lines for it.
@@ -1944,6 +1951,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
             regexMode
               ? searchQuery
               : `(?${input.caseSensitive ? "" : "i"}:${escapeRegExp(input.query)})`,
+            wordRegex !== undefined,
           );
         const confirmation =
           confirmationQuery === searchQuery
@@ -1970,7 +1978,8 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         if (
           input.wholeWord &&
           matchRanges.length === 0 &&
-          !confirmedLines.has(`${match.relativePath}\0${match.lineNumber}`)
+          (!confirmedLines.has(`${match.relativePath}\0${match.lineNumber}`) ||
+            (wordRegex === undefined && !mayHaveMoreLineContent(match.lineContent)))
         ) {
           continue;
         }
@@ -2028,62 +2037,10 @@ export const layer = (key: string) => {
   return Layer.effect(WorkspaceSearchIndex, make(cwd, variant));
 };
 
-class BaseWorkspaceSearchIndexMap extends LayerMap.Service<BaseWorkspaceSearchIndexMap>()(
-  "t3/workspace/WorkspaceSearchIndexMap/Base",
+export class WorkspaceSearchIndexMap extends LayerMap.Service<WorkspaceSearchIndexMap>()(
+  "t3/workspace/WorkspaceSearchIndexMap",
   {
     lookup: layer,
     idleTimeToLive: WORKSPACE_INDEX_IDLE_TTL,
   },
 ) {}
-
-export class WorkspaceSearchIndexMap extends Context.Service<
-  WorkspaceSearchIndexMap,
-  BaseWorkspaceSearchIndexMap["Service"]
->()("t3/workspace/WorkspaceSearchIndex/WorkspaceSearchIndexMap") {
-  static readonly layer = Layer.effect(
-    WorkspaceSearchIndexMap,
-    Effect.gen(function* () {
-      const base = yield* BaseWorkspaceSearchIndexMap;
-      const lruLock = yield* Semaphore.make(1);
-      const recentKeys: Array<string> = [];
-      const touch = Effect.fn("WorkspaceSearchIndexMap.touch")(
-        function* (key: string) {
-          for (let index = recentKeys.length - 1; index >= 0; index -= 1) {
-            const existing = recentKeys[index]!;
-            if (existing === key || !(yield* RcMap.has(base.rcMap, existing))) {
-              recentKeys.splice(index, 1);
-            }
-          }
-          recentKeys.push(key);
-          while (recentKeys.length > WORKSPACE_INDEX_MAX_CACHED) {
-            const oldest = recentKeys.shift();
-            if (oldest !== undefined && oldest !== key) {
-              yield* base.invalidate(oldest);
-            }
-          }
-        },
-        (effect) => lruLock.withPermit(effect),
-      );
-      const get: BaseWorkspaceSearchIndexMap["Service"]["get"] = (key) =>
-        Layer.unwrap(Effect.as(touch(key), base.get(key)));
-      const invalidate: BaseWorkspaceSearchIndexMap["Service"]["invalidate"] = Effect.fn(
-        "WorkspaceSearchIndexMap.invalidate",
-      )(
-        function* (key: string) {
-          const index = recentKeys.indexOf(key);
-          if (index !== -1) recentKeys.splice(index, 1);
-          yield* base.invalidate(key);
-        },
-        (effect) => lruLock.withPermit(effect),
-      );
-      return new Proxy(base, {
-        get(target, prop, receiver) {
-          if (prop === "get") return get;
-          if (prop === "invalidate") return invalidate;
-          const value = Reflect.get(target, prop, receiver);
-          return typeof value === "function" ? value.bind(target) : value;
-        },
-      });
-    }),
-  ).pipe(Layer.provide(BaseWorkspaceSearchIndexMap.layer));
-}

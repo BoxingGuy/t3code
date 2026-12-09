@@ -7,7 +7,7 @@ import {
   undo,
   undoDepth,
 } from "@tiptap/pm/history";
-import type { Fragment, MarkType, Node as ProseMirrorNode } from "@tiptap/pm/model";
+import type { MarkType, Node as ProseMirrorNode } from "@tiptap/pm/model";
 import {
   AllSelection,
   type EditorState,
@@ -18,7 +18,7 @@ import {
   TextSelection,
   type Transaction,
 } from "@tiptap/pm/state";
-import { type Mapping, ReplaceStep, StepMap } from "@tiptap/pm/transform";
+import { type Mapping, StepMap } from "@tiptap/pm/transform";
 import { Decoration, DecorationSet, type EditorView } from "@tiptap/pm/view";
 
 import {
@@ -35,8 +35,6 @@ import { isPasteTransaction } from "~/composer-undo-grouping";
 // clear redo after undo or redo, so until the next edit see `normalizeDetached`.
 
 const STYLE_MARKS: RichTextMark[] = ["bold", "italic", "strike", "code"];
-const STYLE_MARK_SET = new Set<string>(STYLE_MARKS);
-const MARKDOWN_SYNTAX_CHAR = /[*_~`[\]\\]/;
 const PREVIEW_TAGS: Record<Exclude<RichTextMark, "code">, string> = {
   bold: "strong",
   italic: "em",
@@ -432,65 +430,12 @@ function previewDecorations(
   return DecorationSet.create(doc, decorations);
 }
 
-function isStyleMark(mark: { readonly type: MarkType }): boolean {
-  return STYLE_MARK_SET.has(mark.type.name);
-}
-
-function scanDocMarks(
-  doc: ProseMirrorNode,
-  sourceMarkType: MarkType,
-): { readonly hasSourceMark: boolean; readonly hasStyleMark: boolean } {
-  let hasSourceMark = false;
-  let hasStyleMark = false;
-  doc.descendants((node) => {
-    if (hasSourceMark && hasStyleMark) return false;
-    for (const mark of node.marks) {
-      if (mark.type === sourceMarkType) hasSourceMark = true;
-      else if (isStyleMark(mark)) hasStyleMark = true;
-    }
-    return !(hasSourceMark && hasStyleMark);
-  });
-  return { hasSourceMark, hasStyleMark };
-}
-
-function nodeMayIntroduceMarks(node: ProseMirrorNode, sourceMarkType: MarkType): boolean {
-  for (const mark of node.marks) {
-    if (mark.type === sourceMarkType || isStyleMark(mark)) return true;
-  }
-  if (node.isText) {
-    return node.text !== undefined && MARKDOWN_SYNTAX_CHAR.test(node.text);
-  }
-  return fragmentMayIntroduceMarks(node.content, sourceMarkType);
-}
-
-function fragmentMayIntroduceMarks(fragment: Fragment, sourceMarkType: MarkType): boolean {
-  for (let index = 0; index < fragment.childCount; index += 1) {
-    if (nodeMayIntroduceMarks(fragment.child(index), sourceMarkType)) return true;
-  }
-  return false;
-}
-
-function transactionMayIntroduceMarks(tr: Transaction, sourceMarkType: MarkType): boolean {
-  for (const step of tr.steps) {
-    if (step instanceof ReplaceStep) {
-      if (fragmentMayIntroduceMarks(step.slice.content, sourceMarkType)) return true;
-      continue;
-    }
-    return true;
-  }
-  return false;
-}
-
 type MarkdownSourceState = {
   decorations: DecorationSet;
   /** From an undo or redo until the next recorded edit; see `normalizeDetached`. */
   detached: boolean;
   /** Source `normalizeDetached` revealed, which the history knows as styled text. */
   revealed: TextRange[];
-  /** Whether the document currently has any shown markdown source marks. */
-  hasSourceMark: boolean;
-  /** Whether the document currently has any inline style marks. */
-  hasStyleMark: boolean;
 };
 
 const markdownSourceKey = new PluginKey<MarkdownSourceState>("composer-markdown-source");
@@ -529,18 +474,11 @@ function markdownSourcePlugin(type: MarkType): Plugin<MarkdownSourceState> {
       };
     },
     state: {
-      init: (_, state) => {
-        const { hasSourceMark, hasStyleMark } = scanDocMarks(state.doc, type);
-        return {
-          decorations: hasSourceMark
-            ? previewDecorations(state.doc, type, null)
-            : DecorationSet.empty,
-          detached: false,
-          revealed: [],
-          hasSourceMark,
-          hasStyleMark,
-        };
-      },
+      init: (_, state) => ({
+        decorations: previewDecorations(state.doc, type, null),
+        detached: false,
+        revealed: [],
+      }),
       apply: (tr, old, _, state) => {
         const history = isHistoryTransaction(tr);
         const detached =
@@ -553,38 +491,16 @@ function markdownSourcePlugin(type: MarkType): Plugin<MarkdownSourceState> {
               (tr.docChanged
                 ? old.revealed.map((range) => mapRange(tr.mapping, range))
                 : old.revealed));
-
-        let hasSourceMark = old.hasSourceMark;
-        let hasStyleMark = old.hasStyleMark;
-        if (tr.docChanged) {
-          if (
-            old.hasSourceMark ||
-            old.hasStyleMark ||
-            history ||
-            own !== undefined ||
-            transactionMayIntroduceMarks(tr, type)
-          ) {
-            const scanned = scanDocMarks(state.doc, type);
-            hasSourceMark = scanned.hasSourceMark;
-            hasStyleMark = scanned.hasStyleMark;
-          }
-        }
-
         const redraw =
-          (hasSourceMark || old.hasSourceMark) &&
-          (tr.docChanged ||
-            detached !== old.detached ||
-            (detached && tr.selectionSet && !mouseSelecting));
+          tr.docChanged ||
+          detached !== old.detached ||
+          (detached && tr.selectionSet && !mouseSelecting);
         return {
           decorations: redraw
-            ? hasSourceMark
-              ? previewDecorations(state.doc, type, detached ? state.selection : null)
-              : DecorationSet.empty
+            ? previewDecorations(state.doc, type, detached ? state.selection : null)
             : old.decorations,
           detached,
           revealed,
-          hasSourceMark,
-          hasStyleMark,
         };
       },
     },
@@ -611,7 +527,6 @@ function markdownSourcePlugin(type: MarkType): Plugin<MarkdownSourceState> {
       if (!transactions.some((tr) => tr.docChanged || tr.selectionSet)) return null;
       const source = markdownSourceKey.getState(state);
       if (source?.detached) return normalizeDetached(state, source.revealed);
-      if (source && !source.hasSourceMark && !source.hasStyleMark) return null;
       // A paste is not typing: the caret ends past the pasted text's closing markers.
       const tr = normalizeMarkdownSource(
         state,

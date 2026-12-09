@@ -9,9 +9,11 @@ import { rewindFileRestore } from "@t3tools/client-runtime/state/thread-reposito
 import { useAtomValue } from "@effect/atom-react";
 import { T, Var } from "gt-react";
 import { Atom } from "effect/reactivity";
-import { lazy, Suspense } from "react";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { useRightPanelStore } from "~/rightPanelStore";
+import { DeviceSetup } from "../device/DeviceSetup";
+import { PullRequestThreadDialog } from "../PullRequestThreadDialog";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -22,18 +24,13 @@ import {
   AlertDialogTitle,
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
+import { Dialog } from "../ui/dialog";
+import { WizardPopup } from "../ui/wizard";
 import { findRevertCheckpoint } from "@t3tools/client-runtime/state/thread-checkpoints";
 import { useDeviceState } from "../../state/device";
 import { filesystemEnvironment } from "../../state/filesystem";
 import { useEnvironmentQuery } from "../../state/query";
 import { registerThreadOverlay } from "./threadOverlayRetention";
-
-const LazyPullRequestThreadDialog = lazy(() =>
-  import("../PullRequestThreadDialog").then((module) => ({
-    default: module.PullRequestThreadDialog,
-  })),
-);
-const LazyDeviceSetupDialogContent = lazy(() => import("./DeviceSetupDialogContent"));
 
 /**
  * Open state for overlays the chat view hosts. It lives in atoms rather than
@@ -92,20 +89,18 @@ export function PullRequestThreadDialogHost(props: {
   // A checkout can finish after its dialog was replaced or its route left; ignore it then.
   const isCurrent = () => appAtomRegistry.get(pullRequestThreadDialogAtom)?.value === state;
   return (
-    <Suspense fallback={null}>
-      <LazyPullRequestThreadDialog
-        key={state.key}
-        open
-        environmentId={props.environmentId}
-        threadId={props.threadId}
-        cwd={props.cwd}
-        initialReference={state.initialReference}
-        onOpenChange={(open) => {
-          if (!open && isCurrent()) closeThreadOverlay(pullRequestThreadDialogAtom);
-        }}
-        onPrepared={(input) => (isCurrent() ? props.onPrepared(input) : undefined)}
-      />
-    </Suspense>
+    <PullRequestThreadDialog
+      key={state.key}
+      open
+      environmentId={props.environmentId}
+      threadId={props.threadId}
+      cwd={props.cwd}
+      initialReference={state.initialReference}
+      onOpenChange={(open) => {
+        if (!open && isCurrent()) closeThreadOverlay(pullRequestThreadDialogAtom);
+      }}
+      onPrepared={(input) => (isCurrent() ? props.onPrepared(input) : undefined)}
+    />
   );
 }
 
@@ -115,21 +110,17 @@ export function openDeviceSetupDialog(threadKey: string): void {
   appAtomRegistry.set(deviceSetupDialogAtom, { threadKey, value: true });
 }
 
-function LazyDeviceSetupDialogLoader(props: {
-  readonly open: boolean;
-  readonly threadRef: ScopedThreadRef | null;
-  readonly onClose: () => void;
-}) {
-  const { state } = useDeviceState(props.threadRef?.environmentId ?? null);
+function DeviceSetupDialogContent(props: { readonly threadRef: ScopedThreadRef }) {
+  const { state } = useDeviceState(props.threadRef.environmentId);
   return (
-    <Suspense fallback={null}>
-      <LazyDeviceSetupDialogContent
-        open={props.open}
-        threadRef={props.threadRef}
-        state={state}
-        onClose={props.onClose}
-      />
-    </Suspense>
+    <DeviceSetup
+      environmentId={props.threadRef.environmentId}
+      state={state}
+      onComplete={() => {
+        useRightPanelStore.getState().open(props.threadRef, "device");
+        closeThreadOverlay(deviceSetupDialogAtom);
+      }}
+    />
   );
 }
 
@@ -138,13 +129,18 @@ export function DeviceSetupDialogHost(props: {
   readonly threadRef: ScopedThreadRef | null;
 }) {
   const open = useThreadOverlay(deviceSetupDialogAtom, props.threadKey) !== null;
-  if (!open) return null;
+  const { threadRef } = props;
   return (
-    <LazyDeviceSetupDialogLoader
+    <Dialog
       open={open}
-      threadRef={props.threadRef}
-      onClose={() => closeThreadOverlay(deviceSetupDialogAtom)}
-    />
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) closeThreadOverlay(deviceSetupDialogAtom);
+      }}
+    >
+      <WizardPopup>
+        {open && threadRef ? <DeviceSetupDialogContent threadRef={threadRef} /> : null}
+      </WizardPopup>
+    </Dialog>
   );
 }
 
@@ -161,10 +157,9 @@ export function BranchRestoreConfirmHost(props: {
   readonly onConfirm: () => void;
 }) {
   const open = useThreadOverlay(branchRestoreConfirmAtom, props.threadKey) !== null;
-  if (!open) return null;
   return (
     <AlertDialog
-      open
+      open={open}
       onOpenChange={(nextOpen) => {
         if (!nextOpen) closeThreadOverlay(branchRestoreConfirmAtom);
       }}
@@ -218,7 +213,7 @@ export function openRevertConfirm(threadKey: string, pending: PendingRevert): vo
   appAtomRegistry.set(revertConfirmAtom, { threadKey, value: pending });
 }
 
-interface RevertConfirmHostProps {
+export function RevertConfirmHost(props: {
   readonly threadKey: string;
   readonly environmentId: EnvironmentId;
   /** The thread's worktree, which may be a task folder. */
@@ -229,10 +224,10 @@ interface RevertConfirmHostProps {
   > | null;
   readonly worktreePath: string | null;
   readonly onConfirm: (turnCount: number, messageId: MessageId, restoreFiles: boolean) => void;
-}
-
-function RevertConfirmDialog(props: RevertConfirmHostProps & { readonly pending: PendingRevert }) {
-  const checkpoint = findRevertCheckpoint(props.projection, props.pending.turnCount);
+}) {
+  const pending = useThreadOverlay(revertConfirmAtom, props.threadKey);
+  const checkpoint =
+    pending === null ? undefined : findRevertCheckpoint(props.projection, pending.turnCount);
   // Only a missing snapshot depends on the task folder: its repositories may still restore.
   const taskFolderQuery = useEnvironmentQuery(
     checkpoint?.status === "missing" && props.taskFolderPath !== null
@@ -252,13 +247,13 @@ function RevertConfirmDialog(props: RevertConfirmHostProps & { readonly pending:
           taskFolder: taskFolderQuery.data?.taskFolder,
         });
   const confirm = (restoreFiles: boolean) => {
-    if (restoreFiles && fileRestore === null) return;
+    if (pending === null || (restoreFiles && fileRestore === null)) return;
     closeThreadOverlay(revertConfirmAtom);
-    props.onConfirm(props.pending.turnCount, props.pending.messageId, restoreFiles);
+    props.onConfirm(pending.turnCount, pending.messageId, restoreFiles);
   };
   return (
     <AlertDialog
-      open
+      open={pending !== null}
       onOpenChange={(open) => {
         if (!open) closeThreadOverlay(revertConfirmAtom);
       }}
@@ -305,10 +300,4 @@ function RevertConfirmDialog(props: RevertConfirmHostProps & { readonly pending:
       </AlertDialogPopup>
     </AlertDialog>
   );
-}
-
-export function RevertConfirmHost(props: RevertConfirmHostProps) {
-  const pending = useThreadOverlay(revertConfirmAtom, props.threadKey);
-  if (pending === null) return null;
-  return <RevertConfirmDialog {...props} pending={pending} />;
 }

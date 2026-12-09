@@ -40,41 +40,6 @@ function readCommandLineSwitchValue(
   return value.length > 0 ? value : null;
 }
 
-const MEMORY_DISABLE_FEATURES = ["BackForwardCache", "SpareRendererForSitePerProcess"] as const;
-
-function mergeDefaultJsFlags(existing: string | null): string | null {
-  const tokens = existing === null ? [] : existing.split(/\s+/).filter((token) => token.length > 0);
-  if (tokens.some((token) => token === "--expose-gc" || token === "--expose_gc")) {
-    return null;
-  }
-  tokens.push("--expose-gc");
-  return tokens.join(" ");
-}
-
-function parseFeatureNames(value: string | null): ReadonlySet<string> {
-  if (value === null) return new Set();
-  const names = new Set<string>();
-  for (const entry of value.split(",")) {
-    const match = entry.trim().match(/^\*?([^<:]+)/);
-    if (match?.[1]) names.add(match[1]);
-  }
-  return names;
-}
-
-function mergeDisableFeaturesSwitch(input: {
-  readonly existing: string | null;
-  readonly enableFeatures: string | null;
-  readonly featuresToDisable: ReadonlyArray<string>;
-}): string | null {
-  const enabledNames = parseFeatureNames(input.enableFeatures);
-  const disabledNames = parseFeatureNames(input.existing);
-  const additions = input.featuresToDisable.filter(
-    (feature) => !enabledNames.has(feature) && !disabledNames.has(feature),
-  );
-  if (additions.length === 0) return null;
-  return input.existing === null ? additions.join(",") : `${input.existing},${additions.join(",")}`;
-}
-
 const resolveEarlyLinuxElectronOptionsFromProcess = (
   homeDirectory: string,
 ): DesktopEarlyElectronStartup.EarlyLinuxElectronOptions =>
@@ -112,14 +77,6 @@ export const make = Effect.gen(function* () {
       applyDefaultLinuxMallocEnv(process.env);
     }
 
-    // Expose V8's explicit GC for deep-idle compaction while keeping V8's default young-gen sizing.
-    const mergedJsFlags = mergeDefaultJsFlags(
-      readCommandLineSwitchValue(Electron.app.commandLine, "js-flags"),
-    );
-    if (mergedJsFlags !== null) {
-      Electron.app.commandLine.appendSwitch("js-flags", mergedJsFlags);
-    }
-
     const enableFeaturesSwitch = readCommandLineSwitchValue(
       Electron.app.commandLine,
       "enable-features",
@@ -129,14 +86,6 @@ export const make = Effect.gen(function* () {
       "disable-features",
     );
     let effectiveDisableFeaturesSwitch = existingDisableFeaturesSwitch;
-    const mergedMemoryDisableFeatures = mergeDisableFeaturesSwitch({
-      existing: existingDisableFeaturesSwitch,
-      enableFeatures: enableFeaturesSwitch,
-      featuresToDisable: MEMORY_DISABLE_FEATURES,
-    });
-    if (mergedMemoryDisableFeatures !== null) {
-      effectiveDisableFeaturesSwitch = mergedMemoryDisableFeatures;
-    }
 
     const linuxPasswordStoreCommandLine =
       platform === "linux"
