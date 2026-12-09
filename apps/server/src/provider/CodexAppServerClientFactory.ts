@@ -44,7 +44,15 @@ let codexAdapterModulePromise:
   | undefined;
 
 function loadCodexAdapterModule() {
-  return (codexAdapterModulePromise ??= import("../orchestration-v2/Adapters/CodexAdapterV2.ts"));
+  if (codexAdapterModulePromise === undefined) {
+    codexAdapterModulePromise = import("../orchestration-v2/Adapters/CodexAdapterV2.ts").catch(
+      (error) => {
+        codexAdapterModulePromise = undefined;
+        throw error;
+      },
+    );
+  }
+  return codexAdapterModulePromise;
 }
 
 export const layerAppServerClientFactory: Layer.Layer<

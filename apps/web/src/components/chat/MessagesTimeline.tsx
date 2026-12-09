@@ -485,23 +485,10 @@ type TailWindowRowsCache =
     };
 
 interface TimelineInstanceCache {
-  listState: {
-    readonly identity: string;
-    readonly visitToken: number;
-    readonly rememberedPosition: RememberedTimelinePosition | undefined;
-    readonly workGroupViewState: WorkGroupViewState;
-    readonly findOpenAtOpening: boolean;
-  };
-  listOpening: TimelineListOpening;
   positionedVisitToken: number;
   settledVisitToken: number;
   fullListVisitToken: number;
   tailRowsCache: TailWindowRowsCache | null;
-  observedLatestRun: {
-    readonly identity: string;
-    readonly runId: RunId | undefined;
-    readonly status: TimelineLatestRun["status"] | undefined;
-  };
 }
 
 const timelineInstanceCache = new WeakMap<object, TimelineInstanceCache>();
@@ -925,47 +912,51 @@ const ConversationTimeline = memo(function ConversationTimeline({
   // LegendList keys its WeakMap size cache by keyExtractor; a per-mount instance lets
   // unmounted timelines and their detached DOM be collected.
   const [keyExtractor] = useState(createTimelineKeyExtractor);
-  // Snapshot restore positions on identity changes without render-time setState cascades;
-  // ongoing scroll writes must not move them. Find open at the opening is part of the
-  // snapshot: opening find later announces its own navigation (threadFindStore's announceOpening).
-  const [instanceSlot] = useState(() => ({}));
-  let instanceCache = timelineInstanceCache.get(instanceSlot);
-  if (instanceCache === undefined) {
-    const initialListState = timelineListStateFor(listIdentityKey);
-    instanceCache = {
-      listState: {
-        ...initialListState,
-        visitToken: 1,
-        findOpenAtOpening: findOpen,
-      },
-      listOpening: { mounted: false },
-      positionedVisitToken:
-        initialListState.rememberedPosition?.atEnd === false || findOpen ? 0 : 1,
-      settledVisitToken: 0,
-      fullListVisitToken: 0,
-      tailRowsCache: null,
-      observedLatestRun: {
-        identity: listIdentityKey,
-        runId: latestRun?.runId,
-        status: latestRun?.status,
-      },
-    };
-    timelineInstanceCache.set(instanceSlot, instanceCache);
-  } else if (instanceCache.listState.identity !== listIdentityKey) {
-    instanceCache.listState = {
+  // Snapshot restore positions on identity changes; ongoing scroll writes must not move them.
+  // Find open at the opening is part of the snapshot: opening find later
+  // announces its own navigation (threadFindStore's announceOpening).
+  const [listState, setListState] = useState(() => ({
+    ...timelineListStateFor(listIdentityKey),
+    visitToken: 1,
+    findOpenAtOpening: findOpen,
+  }));
+  const [observedLatestRunState, setObservedLatestRunState] = useState(() => ({
+    identity: listIdentityKey,
+    runId: latestRun?.runId,
+    status: latestRun?.status,
+  }));
+  const [listOpeningState, setListOpeningState] = useState<TimelineListOpening>({
+    mounted: false,
+  });
+  let activeListState = listState;
+  if (listState.identity !== listIdentityKey) {
+    activeListState = {
       ...timelineListStateFor(listIdentityKey),
-      visitToken: instanceCache.listState.visitToken + 1,
+      visitToken: listState.visitToken + 1,
       findOpenAtOpening: findOpen,
     };
-    instanceCache.tailRowsCache = null;
-    instanceCache.observedLatestRun = {
+    setListState(activeListState);
+    setObservedLatestRunState({
       identity: listIdentityKey,
       runId: latestRun?.runId,
       status: latestRun?.status,
-    };
+    });
   }
-  const { listState } = instanceCache;
-  const { visitToken, rememberedPosition, workGroupViewState, findOpenAtOpening } = listState;
+  const [instanceSlot] = useState(() => ({}));
+  let instanceCache = timelineInstanceCache.get(instanceSlot);
+  if (instanceCache === undefined) {
+    instanceCache = {
+      positionedVisitToken:
+        activeListState.rememberedPosition?.atEnd === false || activeListState.findOpenAtOpening
+          ? 0
+          : 1,
+      settledVisitToken: 0,
+      fullListVisitToken: 0,
+      tailRowsCache: null,
+    };
+    timelineInstanceCache.set(instanceSlot, instanceCache);
+  }
+  const { visitToken, rememberedPosition, workGroupViewState, findOpenAtOpening } = activeListState;
   const initialExpandedRunIds = rememberedPosition?.disclosures?.runs ?? EMPTY_RUN_IDS;
   const initialExpandedWorkGroupIds =
     rememberedPosition?.disclosures?.workGroups ?? EMPTY_STRING_SET;
@@ -1124,18 +1115,18 @@ const ConversationTimeline = memo(function ConversationTimeline({
   };
 
   // An interrupted run opens its fold; a newer run closes the previous run's.
-  const observedLatestRun = instanceCache.observedLatestRun;
   if (
-    observedLatestRun.runId !== latestRun?.runId ||
-    observedLatestRun.status !== latestRun?.status
+    observedLatestRunState.identity === listIdentityKey &&
+    (observedLatestRunState.runId !== latestRun?.runId ||
+      observedLatestRunState.status !== latestRun?.status)
   ) {
-    const previousRunId = observedLatestRun.runId;
-    const previousStatus = observedLatestRun.status;
-    instanceCache.observedLatestRun = {
+    const previousRunId = observedLatestRunState.runId;
+    const previousStatus = observedLatestRunState.status;
+    setObservedLatestRunState({
       identity: listIdentityKey,
       runId: latestRun?.runId,
       status: latestRun?.status,
-    };
+    });
     if (latestRun && previousRunId !== undefined) {
       if (latestRun.runId === previousRunId) {
         if (previousStatus === "running" && latestRun.status === "interrupted") {
@@ -1452,14 +1443,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
     parentThreadLink === null &&
     historyControls === undefined &&
     footer === null;
-  instanceCache.listOpening = nextListOpening(
-    instanceCache.listOpening,
-    !showsEmptyState,
-    listIdentityKey,
-  );
-  const listOpenedOn = instanceCache.listOpening.mounted
-    ? instanceCache.listOpening.identity
-    : null;
+  const nextOpening = nextListOpening(listOpeningState, !showsEmptyState, listIdentityKey);
+  if (nextOpening !== listOpeningState) {
+    setListOpeningState(nextOpening);
+  }
+  const listOpenedOn = nextOpening.mounted ? nextOpening.identity : null;
   const viewportRef = useRef<TimelineViewport | null>(null);
   const navigateTimeline = () => viewportRef.current?.navigate({ releasesFollow: true });
   const [minimapStore] = useState(createTimelineMinimapStore);

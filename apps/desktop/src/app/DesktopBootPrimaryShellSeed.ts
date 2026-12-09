@@ -142,7 +142,7 @@ function encodeEmptyBootSeed(
   environmentLabel: string | undefined,
 ): SeedSnapshotResult | undefined {
   const withLabel = encodeBootSeed({ environmentId, environmentLabel, projects: [] });
-  if (withLabel.length <= MAX_BOOT_PRIMARY_SHELL_SEED_BYTES) {
+  if (Buffer.byteLength(withLabel, "utf8") <= MAX_BOOT_PRIMARY_SHELL_SEED_BYTES) {
     return { cacheJson: withLabel, seedJson: withLabel };
   }
   const withoutLabel = encodeBootSeed({
@@ -150,7 +150,7 @@ function encodeEmptyBootSeed(
     environmentLabel: undefined,
     projects: [],
   });
-  return withoutLabel.length <= MAX_BOOT_PRIMARY_SHELL_SEED_BYTES
+  return Buffer.byteLength(withoutLabel, "utf8") <= MAX_BOOT_PRIMARY_SHELL_SEED_BYTES
     ? { cacheJson: withoutLabel, seedJson: withoutLabel }
     : undefined;
 }
@@ -159,7 +159,7 @@ function parseCachedBootPrimaryShellSeed(raw: string): {
   readonly valid: boolean;
   readonly seedJson: string | undefined;
 } {
-  if (raw.length === 0 || raw.length > MAX_BOOT_PRIMARY_SHELL_SEED_BYTES) {
+  if (raw.length === 0 || Buffer.byteLength(raw, "utf8") > MAX_BOOT_PRIMARY_SHELL_SEED_BYTES) {
     return { valid: false, seedJson: undefined };
   }
   const decoded = decodeBootPrimaryShellJson(raw);
@@ -257,7 +257,7 @@ function readBootPrimaryShellSeedFromSqlite(stateDir: string): SeedSnapshotResul
         environmentLabel,
         projects: projects.slice(0, count),
       });
-      if (encoded.length <= MAX_BOOT_PRIMARY_SHELL_SEED_BYTES) {
+      if (Buffer.byteLength(encoded, "utf8") <= MAX_BOOT_PRIMARY_SHELL_SEED_BYTES) {
         return { cacheJson: encoded, seedJson: encoded };
       }
       count = count === 1 ? 0 : Math.max(1, Math.floor(count / 2));

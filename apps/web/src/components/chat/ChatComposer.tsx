@@ -353,6 +353,7 @@ import { useFreshSessionArmed } from "./freshSessionArms";
 
 // Keep deferred store sync + immediate persist flush strictly inside the 300ms crash-durability budget.
 const COMPOSER_PROMPT_SYNC_DEBOUNCE_MS = 180;
+const COMPOSER_PROMPT_SYNC_MAX_WAIT_MS = 280;
 
 function consumePasteAsTextShortcut(deadline: { current: number }): boolean {
   const armed = Date.now() <= deadline.current;
@@ -1560,6 +1561,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     readonly cursor: number;
   } | null>(null);
   const pendingPromptSyncTimerRef = useRef<number | null>(null);
+  const pendingPromptSyncStartedAtRef = useRef<number | null>(null);
   const promptSyncGenerationRef = useRef(0);
   const composerFormWidthRef = useRef<number | null>(null);
   const lastSyncedStorePromptRef = useRef<{
@@ -1581,6 +1583,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         pendingPromptSyncTimerRef.current = null;
       }
       pendingPromptSyncRef.current = null;
+      pendingPromptSyncStartedAtRef.current = null;
       lastFlushedPromptRef.current = null;
       const editorPrompt = composerEditorRef.current?.readSnapshot().value;
       const expectedPrompt = options?.expectedPrompt ?? lastSyncedStorePromptRef.current.prompt;
@@ -1592,11 +1595,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   );
 
   const flushPendingPromptSync = useStableCallback(
-    (options?: { readonly deferred?: boolean; readonly syncCursor?: boolean }) => {
+    (options?: {
+      readonly deferred?: boolean;
+      readonly syncCursor?: boolean;
+      readonly flushPersist?: boolean;
+    }) => {
       if (pendingPromptSyncTimerRef.current !== null) {
         window.clearTimeout(pendingPromptSyncTimerRef.current);
         pendingPromptSyncTimerRef.current = null;
       }
+      pendingPromptSyncStartedAtRef.current = null;
       const pending = pendingPromptSyncRef.current;
       if (pending === null) return;
       pendingPromptSyncRef.current = null;
@@ -1608,7 +1616,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       const commit = () => {
         if (promptSyncGenerationRef.current !== generation) return;
         setComposerDraftPrompt(liveTarget, pending.prompt);
-        if (options?.deferred) {
+        if (options?.deferred || options?.flushPersist) {
           flushComposerDraftPersistence();
         }
         if (
@@ -1638,13 +1646,24 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         flushPendingPromptSync();
         return;
       }
+      const now = Date.now();
+      const startedAt = pendingPromptSyncStartedAtRef.current ?? now;
+      pendingPromptSyncStartedAtRef.current = startedAt;
+      const remainingMaxWaitMs = Math.max(0, startedAt + COMPOSER_PROMPT_SYNC_MAX_WAIT_MS - now);
+      if (remainingMaxWaitMs === 0) {
+        flushPendingPromptSync({ deferred: true });
+        return;
+      }
       if (pendingPromptSyncTimerRef.current !== null) {
         window.clearTimeout(pendingPromptSyncTimerRef.current);
       }
-      pendingPromptSyncTimerRef.current = window.setTimeout(() => {
-        pendingPromptSyncTimerRef.current = null;
-        flushPendingPromptSync({ deferred: true });
-      }, COMPOSER_PROMPT_SYNC_DEBOUNCE_MS);
+      pendingPromptSyncTimerRef.current = window.setTimeout(
+        () => {
+          pendingPromptSyncTimerRef.current = null;
+          flushPendingPromptSync({ deferred: true });
+        },
+        Math.min(COMPOSER_PROMPT_SYNC_DEBOUNCE_MS, remainingMaxWaitMs),
+      );
     },
   );
 
@@ -1888,7 +1907,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- flushes deferred local typing into the outgoing draft before switching threads or unmounting
   useLayoutEffect(() => {
     return () => {
-      flushPendingPromptSync({ syncCursor: false });
+      flushPendingPromptSync({ syncCursor: false, flushPersist: true });
     };
   }, [composerDraftTargetKey, flushPendingPromptSync]);
 
@@ -1919,7 +1938,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     const pending = pendingPromptSyncRef.current;
     if (pending !== null && pending.targetKey === composerDraftTargetKey) {
       if (storePromptChanged && !wasOurFlush) {
-        cancelPendingPromptSync();
+        cancelPendingPromptSync({ forceEditorSync: true, expectedPrompt: prompt });
         promptRef.current = prompt;
       }
       return;

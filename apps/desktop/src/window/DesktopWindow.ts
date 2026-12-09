@@ -745,8 +745,11 @@ export const make = Effect.gen(function* () {
     }
     holdBackgroundThrottlingOff(window.webContents, "initial-reveal", true);
 
-    // Custom frontends (local dir or dev server) may not emit the built-in reveal IPC; reveal on ready-to-show.
-    const isCustomFrontendActive = persistedSettings.customFrontend !== null;
+    // Active custom frontends (local dir or dev server) may not emit the built-in reveal IPC; reveal on ready-to-show.
+    const isCustomFrontendActive =
+      desktopState.customFrontendActive !== undefined
+        ? yield* Ref.get(desktopState.customFrontendActive)
+        : false;
     let revealState: MainWindowRevealState = {
       _tag: "Pending",
       windowPainted: false,
@@ -1064,12 +1067,6 @@ export const make = Effect.gen(function* () {
         isDevelopment: environment.isDevelopment,
       },
     );
-
-    // Desktop IPC only answers the main window, so register it and begin loading immediately
-    // before non-boot bounds, zoom, context-menu, and spellchecker wiring.
-    yield* electronWindow.setMain(window);
-    yield* dispatchRevealEvent({ _tag: "NavigationStarted" });
-    loadApplication();
 
     yield* rendererHistory.register(window.webContents, { surface: "main" });
     if (environment.platform === "darwin") {
@@ -1482,6 +1479,11 @@ export const make = Effect.gen(function* () {
       void runPromise(electronWindow.clearMain(Option.some(window)));
     });
 
+    // Register main window and start loading after all window/popout/webview/closed listeners are attached.
+    yield* electronWindow.setMain(window);
+    yield* dispatchRevealEvent({ _tag: "NavigationStarted" });
+    loadApplication();
+
     return Option.some(window);
   });
 
@@ -1659,6 +1661,8 @@ export const make = Effect.gen(function* () {
       const pending = pendingMainReveals.get(window.value);
       if (pending !== undefined) {
         yield* pending;
+      } else {
+        yield* electronWindow.reveal(window.value);
       }
     }),
     takePreloadBoot: Effect.sync(() => {

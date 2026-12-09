@@ -631,10 +631,7 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
               ? signal.event
               : undefined;
           if (snapshot !== undefined) {
-            const bytes = yield* encodeQueue(snapshot).pipe(
-              Effect.map((encoded) => Buffer.byteLength(encoded)),
-              Effect.orElseSucceed(() => 0),
-            );
+            const bytes = Buffer.byteLength(yield* encodeQueue(snapshot));
             const entity = snapshotEntity(snapshot);
             let urgent = isFinalSnapshot(snapshot);
             if (urgent) {

@@ -295,7 +295,9 @@ const restartOnFeatureFlagChange = Effect.fn("desktop.restartOnFeatureFlagChange
 
 const prepareDesktopRendererSurface = Effect.fn("desktop.prepareRendererSurface")(function* (
   userDataPath: string,
+  updatesConfigured: Deferred.Deferred<void>,
 ) {
+  const state = yield* DesktopState.DesktopState;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const electronProtocol = yield* ElectronProtocol.ElectronProtocol;
   const frontend = yield* DesktopCustomFrontend.DesktopCustomFrontend;
@@ -318,11 +320,18 @@ const prepareDesktopRendererSurface = Effect.fn("desktop.prepareRendererSurface"
         yield* installDesktopIpcHandlers();
         yield* logBootstrapInfo("bootstrap ipc handlers registered");
       }),
-      frontend.start,
+      frontend.start.pipe(
+        Effect.ensuring(
+          state.customFrontendActive !== undefined
+            ? Ref.set(state.customFrontendActive, frontend.current() !== undefined)
+            : Effect.void,
+        ),
+      ),
       updates.configure.pipe(
         Effect.catchCause((cause) =>
           logStartupError("desktop updates initialization failed", { cause: Cause.pretty(cause) }),
         ),
+        Effect.ensuring(Deferred.succeed(updatesConfigured, undefined)),
       ),
       legacyLocalStorage.load(userDataPath),
     ],
@@ -500,7 +509,23 @@ const bootstrap = Effect.fn("desktop.bootstrap")(function* (
     Effect.tap(() => logBootstrapInfo("desktop app control socket ready")),
     Effect.catch((error) => logStartupError("desktop app control socket unavailable", { error })),
   );
-  if (settings.localEnvironmentEnabled && (!backendStarted || (yield* Ref.get(state.quitting)))) {
+  if (yield* Ref.get(state.quitting)) {
+    return;
+  }
+  if (settings.localEnvironmentEnabled && !backendStarted) {
+    if (Option.isSome(earlyMainWindow)) {
+      if (environment.platform !== "darwin") {
+        yield* applicationMenu.configure.pipe(
+          Effect.catchCause((cause) =>
+            logStartupError("desktop application menu initialization failed", {
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        );
+      }
+      yield* shellEnvironment.releaseStartupRefresh ?? Effect.void;
+      yield* startDeferredDesktopServices;
+    }
     return;
   }
 
@@ -685,14 +710,20 @@ const startup = Effect.gen(function* () {
         })
       : Effect.void;
   const rendererSurfaceReady = yield* Deferred.make<void>();
+  const updatesConfigured = yield* Deferred.make<void>();
   if (state.rendererSurfaceReady !== undefined) {
     yield* Ref.set(state.rendererSurfaceReady, rendererSurfaceReady);
   }
   [, backendStarted] = yield* Effect.all(
     [
       Effect.gen(function* () {
-        yield* prepareDesktopRendererSurface(userDataPath).pipe(
-          Effect.ensuring(Deferred.succeed(rendererSurfaceReady, undefined)),
+        yield* prepareDesktopRendererSurface(userDataPath, updatesConfigured).pipe(
+          Effect.ensuring(
+            Effect.all([
+              Deferred.succeed(updatesConfigured, undefined),
+              Deferred.succeed(rendererSurfaceReady, undefined),
+            ]),
+          ),
         );
         if (canCreateMainWindowEarly && !(yield* Ref.get(state.quitting))) {
           const mainWindow = yield* desktopWindow.ensureMain;
@@ -702,6 +733,9 @@ const startup = Effect.gen(function* () {
       Effect.gen(function* () {
         const prepared = yield* prepareLocalBackend;
         if (!prepared || (yield* Ref.get(state.quitting))) return false;
+        // Wait for updates.configure so DesktopBackendConfiguration reads the resolved canInstallUpdates flag.
+        yield* Deferred.await(updatesConfigured);
+        if (yield* Ref.get(state.quitting)) return false;
         return yield* launchLocalBackend;
       }),
       configureMacosApplicationMenu,

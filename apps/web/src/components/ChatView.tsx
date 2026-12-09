@@ -3074,12 +3074,29 @@ const ChatView = memo(function ChatView(props: ChatViewProps) {
         overlayElement.querySelector<HTMLElement>('[data-chat-composer-stack="true"]'))
       : null;
     publishComposerOverlayHeightStable();
-    return observeResize(stack ?? overlayElement, publishObservedComposerOverlayHeightStable);
+    let scrollToBottomRafId: number | null = null;
+    const unsubscribeScrollToBottom = scrollToBottomSubscription.subscribe(() => {
+      if (scrollToBottomRafId !== null) return;
+      scrollToBottomRafId = window.requestAnimationFrame(() => {
+        scrollToBottomRafId = null;
+        publishComposerOverlayHeightStable();
+      });
+    });
+    const stopResize = observeResize(
+      stack ?? overlayElement,
+      publishObservedComposerOverlayHeightStable,
+    );
+    return () => {
+      unsubscribeScrollToBottom();
+      if (scrollToBottomRafId !== null) window.cancelAnimationFrame(scrollToBottomRafId);
+      stopResize();
+    };
   }, [
     hasActiveThread,
     isDraftHeroState,
     publishComposerOverlayHeightStable,
     publishObservedComposerOverlayHeightStable,
+    scrollToBottomSubscription,
     terminalUiState.terminalOpen,
   ]);
   const openPanelPullRequestUrl = useOpenPanelPullRequestUrl(activeThreadRef);

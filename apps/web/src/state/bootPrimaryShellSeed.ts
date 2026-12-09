@@ -119,11 +119,7 @@ export function readBootPrimaryEnvironmentLabel(): string | null {
   return readBootPrimaryShellSeed()?.environmentLabel ?? null;
 }
 
-export function readBootPrimaryProjects(): ReadonlyArray<EnvironmentProject> {
-  return readBootPrimaryShellSeed()?.projects ?? EMPTY_BOOT_PROJECTS;
-}
-
-export function writeBootPrimaryShellSeed(
+function writeBootPrimaryShellSeed(
   environmentId: EnvironmentId,
   projects: ReadonlyArray<OrchestrationProjectShell>,
   environmentLabel?: string | null,

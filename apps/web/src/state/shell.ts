@@ -13,11 +13,7 @@ import {
   type EnvironmentCatalogState,
   enabledEnvironmentIds,
 } from "@t3tools/client-runtime/state/connections";
-import type {
-  EnvironmentId,
-  OrchestrationProjectShell,
-  OrchestrationV2ShellSnapshot,
-} from "@t3tools/contracts";
+import type { EnvironmentId, OrchestrationV2ShellSnapshot } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -26,29 +22,13 @@ import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { isHostedStaticApp } from "../hostedPairing";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
-import { appAtomRegistry } from "../rpc/atomRegistry";
 import {
   readBootPrimaryEnvironmentId,
   readBootPrimaryEnvironmentLabel,
-  readBootPrimaryProjects,
   readBootPrimaryShellSeed,
-  writeBootPrimaryShellSeed,
 } from "./bootPrimaryShellSeed";
 
-export { readBootPrimaryEnvironmentId, readBootPrimaryEnvironmentLabel, readBootPrimaryProjects };
-
-export function syncBootPrimaryShellSeed(
-  environmentId: EnvironmentId,
-  projects: ReadonlyArray<OrchestrationProjectShell>,
-  environmentLabel?: string | null,
-): void {
-  const resolvedLabel =
-    environmentLabel !== undefined
-      ? environmentLabel
-      : (appAtomRegistry.get(environmentCatalog.catalogValueAtom).entries.get(environmentId)?.target
-          .label ?? null);
-  writeBootPrimaryShellSeed(environmentId, projects, resolvedLabel);
-}
+export { readBootPrimaryEnvironmentId, readBootPrimaryEnvironmentLabel };
 
 export const shellEnvironment = createShellEnvironmentAtoms(connectionAtomRuntime);
 export const environmentShell = createEnvironmentShellAtoms(connectionAtomRuntime);

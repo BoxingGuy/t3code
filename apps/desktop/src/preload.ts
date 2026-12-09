@@ -92,8 +92,7 @@ if (isInitialWindowBoot) {
     }
     if (
       typeof preloadBoot?.bootPrimaryShellSeedJson === "string" &&
-      preloadBoot.bootPrimaryShellSeedJson.length > 0 &&
-      window.localStorage.getItem("t3code:boot-shell-v1") === null
+      preloadBoot.bootPrimaryShellSeedJson.length > 0
     ) {
       window.localStorage.setItem("t3code:boot-shell-v1", preloadBoot.bootPrimaryShellSeedJson);
     }

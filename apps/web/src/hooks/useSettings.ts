@@ -165,17 +165,6 @@ function syncOnboardingCompletedHint(onboardingCompletedAt: string | null): void
   }
 }
 
-/** Synchronous hint so returning desktop launches avoid waiting on async settings IPC. */
-export function readOnboardingCompletedHint(): boolean {
-  const storage = getOnboardingHintStorage();
-  if (storage === null) return false;
-  try {
-    return storage.getItem(ONBOARDING_COMPLETED_HINT_STORAGE_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
 type UnifiedSettingsPatch = ServerSettingsPatch & ClientSettingsPatch;
 
 const clientSettingsListeners = new Set<() => void>();

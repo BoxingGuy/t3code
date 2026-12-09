@@ -119,24 +119,27 @@ const make = Effect.gen(function* () {
     yield* forkParked(run);
   });
 
-  const tick = Ref.get(sources).pipe(
-    Effect.flatMap((current) =>
-      Effect.forEach(
-        current.values(),
-        (entry) =>
-          Effect.gen(function* () {
-            if (entry.dueHint !== undefined) {
-              const dueAtMs = yield* entry.dueHint.nextDueAtMs;
-              if (dueAtMs !== null && Number.isFinite(dueAtMs)) {
+  const tick = Effect.gen(function* () {
+    const current = yield* Ref.get(sources);
+    const nowMs = yield* Clock.currentTimeMillis;
+    yield* Effect.forEach(
+      current.values(),
+      (entry) =>
+        Effect.gen(function* () {
+          if (entry.dueHint !== undefined) {
+            const dueAtMs = yield* entry.dueHint.nextDueAtMs;
+            if (dueAtMs !== null) {
+              if (dueAtMs > nowMs) return;
+              if (Number.isFinite(dueAtMs)) {
                 entry.lastDispatchedDueAtMs = dueAtMs;
               }
             }
-            yield* entry.run;
-          }),
-        { discard: true },
-      ),
-    ),
-  );
+          }
+          yield* entry.run;
+        }),
+      { discard: true },
+    );
+  });
 
   let nextFallbackTickAtMs: number | null = null;
   const nextWakePlan = Effect.gen(function* () {

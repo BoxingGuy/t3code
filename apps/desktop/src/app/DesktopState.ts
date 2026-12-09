@@ -25,6 +25,8 @@ export class DesktopState extends Context.Service<
     readonly databaseMigrationProgress: Ref.Ref<DatabaseMigrationProgress | null>;
     // Gate main-window creation on protocol/IPC setup while local backend startup runs concurrently.
     readonly rendererSurfaceReady: Ref.Ref<Deferred.Deferred<void> | null>;
+    // True only when DesktopCustomFrontend.start resolved an active custom frontend source.
+    readonly customFrontendActive: Ref.Ref<boolean>;
   }
 >()("@t3tools/desktop/app/DesktopState") {}
 
@@ -35,6 +37,7 @@ const make = Effect.all({
   primaryBackendStartup: SubscriptionRef.make<PrimaryBackendStartup>({ _tag: "Starting" }),
   databaseMigrationProgress: Ref.make<DatabaseMigrationProgress | null>(null),
   rendererSurfaceReady: Ref.make<Deferred.Deferred<void> | null>(null),
+  customFrontendActive: Ref.make(false),
 });
 
 export const layer = Layer.effect(DesktopState, make);

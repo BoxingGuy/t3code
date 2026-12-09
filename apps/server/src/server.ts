@@ -1004,12 +1004,9 @@ const layerMakeRoutes = Layer.mergeAll(
       Layer.provideMerge(
         Layer.mergeAll(
           SpeechServiceLazy.layer,
-          SpeechAligner.layer.pipe(
-            Layer.provideMerge(LocalSpeechSynthesis.layer),
-            Layer.provide(SpeechModelStore.layer),
-          ),
+          SpeechAligner.layer.pipe(Layer.provideMerge(LocalSpeechSynthesis.layer)),
           MathSpeech.layer,
-        ),
+        ).pipe(Layer.provide(SpeechModelStore.layer)),
       ),
     ),
   ),

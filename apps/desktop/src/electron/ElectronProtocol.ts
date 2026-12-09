@@ -313,11 +313,14 @@ async function serveDesktopAssetFast(input: {
   const mayFallbackToIndex = NodePath.extname(assetPath) === "" || isDocumentRequest(request);
   let filePath = assetPath;
   let contents: Buffer | null = null;
-  const readValidated = async (candidate: string): Promise<Buffer | null> => {
+  const readValidated = async (candidate: string): Promise<Buffer | "forbidden" | null> => {
     if (local) {
       const resolved = await NodeFSP.realpath(candidate).catch(() => null);
-      if (resolved === null || !resolved.startsWith(rootWithSep)) {
+      if (resolved === null) {
         return null;
+      }
+      if (!resolved.startsWith(rootWithSep)) {
+        return "forbidden";
       }
       return readAssetFileOrNull(resolved);
     }
@@ -328,7 +331,11 @@ async function serveDesktopAssetFast(input: {
       !local && input.consumePreloadedAsset !== null
         ? input.consumePreloadedAsset(assetPath)
         : null;
-    contents = preloadedAsset !== null ? await preloadedAsset : await readValidated(assetPath);
+    const loaded = preloadedAsset !== null ? await preloadedAsset : await readValidated(assetPath);
+    if (loaded === "forbidden") {
+      return new Response(null, { status: 404, headers: cspHeaders });
+    }
+    contents = loaded;
   }
   if (contents === null) {
     if (assetPath !== root && !mayFallbackToIndex) {
@@ -337,7 +344,11 @@ async function serveDesktopAssetFast(input: {
     filePath = indexPath;
     const preloaded =
       !local && input.consumePreloadedIndexHtml !== null ? input.consumePreloadedIndexHtml() : null;
-    contents = preloaded !== null ? await preloaded : await readValidated(indexPath);
+    const loaded = preloaded !== null ? await preloaded : await readValidated(indexPath);
+    if (loaded === "forbidden") {
+      return new Response(null, { status: 404, headers: cspHeaders });
+    }
+    contents = loaded;
   }
   if (contents === null) return new Response(null, { status: 404, headers: cspHeaders });
   const headers: Record<string, string> = {
