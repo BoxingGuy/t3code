@@ -10,7 +10,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 const MAX_BOOT_PRIMARY_SHELL_SEED_PROJECTS = 32;
-// Keep preload argv payload well under OS command-line length limits (32 KB on Windows).
+// Keep the one-shot preload IPC boot seed compact.
 const MAX_BOOT_PRIMARY_SHELL_SEED_BYTES = 12_000;
 const BOOT_PRIMARY_SHELL_CACHE_FILENAME = "boot-shell-seed.json";
 

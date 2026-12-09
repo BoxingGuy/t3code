@@ -127,6 +127,7 @@ import {
   composerFileNeedsReattach,
   composerDraftHasUserContent,
   composerTargetKey,
+  flushComposerDraftPersistence,
   readComposerDraftPrompt,
   registerPreUnloadComposerFlush,
   resolveLiveComposerDraftTarget,
@@ -350,7 +351,8 @@ import { composerCommandKeyHandler } from "./composerCommandKey";
 import { promptSuggestionToAccept, usePromptSuggestion } from "./usePromptSuggestion";
 import { useFreshSessionArmed } from "./freshSessionArms";
 
-const COMPOSER_PROMPT_SYNC_DEBOUNCE_MS = 450;
+// Keep deferred store sync + immediate persist flush strictly inside the 300ms crash-durability budget.
+const COMPOSER_PROMPT_SYNC_DEBOUNCE_MS = 180;
 
 function consumePasteAsTextShortcut(deadline: { current: number }): boolean {
   const armed = Date.now() <= deadline.current;
@@ -1606,6 +1608,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       const commit = () => {
         if (promptSyncGenerationRef.current !== generation) return;
         setComposerDraftPrompt(liveTarget, pending.prompt);
+        if (options?.deferred) {
+          flushComposerDraftPersistence();
+        }
         if (
           options?.syncCursor !== false &&
           composerDraftTargetKeyRef.current === pending.targetKey

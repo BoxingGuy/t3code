@@ -248,6 +248,10 @@ const composerPersistStorage: PersistStorage<ComposerPersistState> = {
 
 const preUnloadComposerFlushListeners = new Set<() => void>();
 
+export function flushComposerDraftPersistence(): void {
+  composerDebouncedStorage.flush();
+}
+
 export function registerPreUnloadComposerFlush(listener: () => void): () => void {
   preUnloadComposerFlushListeners.add(listener);
   return () => {

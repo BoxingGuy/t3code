@@ -1620,17 +1620,22 @@ export const make = Effect.gen(function* () {
         ]),
       ),
     );
+  let nextPrLookupEpochValue = 0;
+  let prLookupEvictionEpoch = 0;
   const prLookupEpochByCwd = new Map<string, number>();
-  const prLookupEpoch = (cwd: string) => prLookupEpochByCwd.get(cwd) ?? 0;
+  const prLookupEpoch = (cwd: string) => prLookupEpochByCwd.get(cwd) ?? prLookupEvictionEpoch;
   const bumpPrLookupEpoch = (cwd: string) =>
     normalizeStatusCacheKey(cwd).pipe(
       Effect.map((cacheKey) => {
-        const nextEpoch = prLookupEpoch(cacheKey) + 1;
+        const nextEpoch = ++nextPrLookupEpochValue;
         prLookupEpochByCwd.delete(cacheKey);
         prLookupEpochByCwd.set(cacheKey, nextEpoch);
         if (prLookupEpochByCwd.size > STATUS_RESULT_CACHE_CAPACITY * 2) {
           const oldest = prLookupEpochByCwd.keys().next().value;
-          if (oldest !== undefined) prLookupEpochByCwd.delete(oldest);
+          if (oldest !== undefined) {
+            prLookupEpochByCwd.delete(oldest);
+            prLookupEvictionEpoch = ++nextPrLookupEpochValue;
+          }
         }
       }),
     );

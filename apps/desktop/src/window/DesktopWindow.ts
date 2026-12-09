@@ -32,7 +32,6 @@ import {
   readBootPrimaryShellSeedJsonAsync,
 } from "../app/DesktopBootPrimaryShellSeed.ts";
 import * as DesktopClerk from "../app/DesktopClerk.ts";
-import * as DesktopCustomFrontend from "../app/DesktopCustomFrontend.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopLegacyLocalStorage from "../app/DesktopLegacyLocalStorage.ts";
 import * as DesktopPrimaryPaste from "../app/DesktopPrimaryPaste.ts";
@@ -214,11 +213,6 @@ function getInitialWindowBackgroundColor(shouldUseDarkColors: boolean): string {
 
 type DisplayBounds = Pick<Electron.Rectangle, "x" | "y" | "width" | "height">;
 
-interface DisplayGeometry {
-  readonly bounds: DisplayBounds;
-  readonly workArea: DisplayBounds;
-}
-
 // A window snapped to a display edge can be reported 1px past that edge.
 const SAVED_BOUNDS_EDGE_TOLERANCE_PX = 1;
 
@@ -310,36 +304,6 @@ export function resolveInitialMainWindowBounds(
     return persistedBounds;
   }
   return DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE;
-}
-
-function resolveMaximizedMainWindowWorkArea(
-  persistedBounds: DesktopAppSettings.DesktopWindowBounds | null,
-  displays: readonly DisplayGeometry[],
-): DesktopAppSettings.DesktopWindowBounds | null {
-  if (displays.length === 0) return null;
-  let targetDisplay: DisplayGeometry | undefined;
-  if (persistedBounds !== null) {
-    targetDisplay = displays.find((display) =>
-      windowFitsWithinDisplay(persistedBounds, display.bounds),
-    );
-    if (targetDisplay === undefined) {
-      const matchedBounds = displayMatching(
-        persistedBounds,
-        displays.map((display) => display.bounds),
-      );
-      if (matchedBounds !== undefined) {
-        targetDisplay = displays.find((display) => display.bounds === matchedBounds);
-      }
-    }
-  }
-  const workArea = (targetDisplay ?? displays[0])?.workArea;
-  if (workArea === undefined) return null;
-  return DesktopAppSettings.normalizeMainWindowBounds({
-    x: Math.round(workArea.x),
-    y: Math.round(workArea.y),
-    width: Math.round(workArea.width),
-    height: Math.round(workArea.height),
-  });
 }
 
 function buildConnectingSplashDataUrl(
@@ -545,7 +509,6 @@ export const make = Effect.gen(function* () {
   const legacyLocalStorage = yield* Effect.serviceOption(
     DesktopLegacyLocalStorage.DesktopLegacyLocalStorage,
   );
-  const customFrontend = yield* Effect.serviceOption(DesktopCustomFrontend.DesktopCustomFrontend);
   const serverExposure = yield* Effect.serviceOption(DesktopServerExposure.DesktopServerExposure);
   const hostEnvironment = yield* Effect.serviceOption(HostProcess.Environment);
   const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
@@ -618,35 +581,27 @@ export const make = Effect.gen(function* () {
     const shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
     const persistedSettings = yield* desktopSettings.get;
     const persistedBounds = persistedSettings.mainWindowBounds;
-    const displayGeometriesResult = yield* Effect.sync(() => {
+    const displayBoundsResult = yield* Effect.sync(() => {
       try {
         return {
           _tag: "Success" as const,
-          displays: Electron.screen.getAllDisplays().map((display) => ({
-            bounds: display.bounds,
-            workArea: display.workArea ?? display.bounds,
-          })),
+          displays: Electron.screen.getAllDisplays().map((display) => display.bounds),
         };
       } catch (cause) {
         return { _tag: "Failure" as const, cause };
       }
     });
-    const displayGeometries =
-      displayGeometriesResult._tag === "Success"
-        ? displayGeometriesResult.displays
+    const displayBounds =
+      displayBoundsResult._tag === "Success"
+        ? displayBoundsResult.displays
         : yield* logWindowWarning("failed to read connected displays; using defaults", {
-            cause: displayGeometriesResult.cause,
-          }).pipe(Effect.as<readonly DisplayGeometry[]>([]));
-    const displayBounds = displayGeometries.map((display) => display.bounds);
+            cause: displayBoundsResult.cause,
+          }).pipe(Effect.as<readonly DisplayBounds[]>([]));
     const initialBounds = resolveInitialMainWindowBounds(persistedBounds, displayBounds);
     const restoredPersistedBounds = persistedBounds !== null && initialBounds === persistedBounds;
     if (persistedBounds !== null && initialBounds === DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE) {
       yield* logWindowWarning("saved main window bounds could not be restored; using defaults");
     }
-    const maximizedWorkArea = persistedSettings.mainWindowMaximized
-      ? resolveMaximizedMainWindowWorkArea(persistedBounds, displayGeometries)
-      : null;
-    const constructorBounds = maximizedWorkArea ?? initialBounds;
     if (yield* Ref.get(desktopState.quitting)) return Option.none();
     const readOptional = <A, E>(effect: Effect.Effect<A, E>): Effect.Effect<Option.Option<A>> =>
       effect.pipe(
@@ -760,7 +715,7 @@ export const make = Effect.gen(function* () {
     };
     pendingPreloadBoot = preloadBootPayload;
     const window = yield* electronWindow.create({
-      ...constructorBounds,
+      ...initialBounds,
       minWidth: DesktopAppSettings.MIN_MAIN_WINDOW_SIZE.width,
       minHeight: DesktopAppSettings.MIN_MAIN_WINDOW_SIZE.height,
       show: false,
@@ -790,8 +745,8 @@ export const make = Effect.gen(function* () {
     }
     holdBackgroundThrottlingOff(window.webContents, "initial-reveal", true);
 
-    const isCustomFrontendActive =
-      Option.isSome(customFrontend) && customFrontend.value.current() !== undefined;
+    // Custom frontends (local dir or dev server) may not emit the built-in reveal IPC; reveal on ready-to-show.
+    const isCustomFrontendActive = persistedSettings.customFrontend !== null;
     let revealState: MainWindowRevealState = {
       _tag: "Pending",
       windowPainted: false,
@@ -817,10 +772,7 @@ export const make = Effect.gen(function* () {
       if (environment.platform === "darwin") {
         syncMacosWindowButtons(window);
       }
-      if (
-        persistedSettings.mainWindowMaximized &&
-        (environment.platform !== "darwin" || maximizedWorkArea === null)
-      ) {
+      if (persistedSettings.mainWindowMaximized) {
         window.maximize();
       }
       yield* electronWindow.reveal(window);
@@ -1149,11 +1101,8 @@ export const make = Effect.gen(function* () {
         return lastPersistableState;
       }
       const currentBounds = window.getBounds();
-      const isAtInitialWorkArea =
-        maximizedWorkArea !== null && windowBoundsEqual(currentBounds, maximizedWorkArea);
-      const isMaximized =
-        window.isMaximized() || (restoredMaximizedNormalBounds !== null && isAtInitialWorkArea);
-      if (!isMaximized && !window.isFullScreen() && !isAtInitialWorkArea) {
+      const isMaximized = window.isMaximized();
+      if (!isMaximized && !window.isFullScreen()) {
         restoredMaximizedNormalBounds = null;
       }
       const bounds =
@@ -1162,9 +1111,7 @@ export const make = Effect.gen(function* () {
               const rawNormalBounds = window.getNormalBounds();
               const normalBounds =
                 restoredMaximizedNormalBounds !== null &&
-                (windowBoundsEqual(rawNormalBounds, currentBounds) ||
-                  (maximizedWorkArea !== null &&
-                    windowBoundsEqual(rawNormalBounds, maximizedWorkArea)))
+                windowBoundsEqual(rawNormalBounds, currentBounds)
                   ? restoredMaximizedNormalBounds
                   : rawNormalBounds;
               return normalBoundsOnWindowDisplay(
@@ -1494,18 +1441,7 @@ export const make = Effect.gen(function* () {
     window.on("move", scheduleBoundsPersist);
     window.on("maximize", scheduleBoundsPersist);
     window.on("unmaximize", () => {
-      if (restoredMaximizedNormalBounds !== null) {
-        const boundsToRestore = restoredMaximizedNormalBounds;
-        restoredMaximizedNormalBounds = null;
-        if (
-          maximizedWorkArea !== null &&
-          !window.isDestroyed() &&
-          typeof window.setBounds === "function" &&
-          windowBoundsEqual(window.getBounds(), maximizedWorkArea)
-        ) {
-          window.setBounds(boundsToRestore);
-        }
-      }
+      restoredMaximizedNormalBounds = null;
       scheduleBoundsPersist();
     });
     window.on("close", () => {

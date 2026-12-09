@@ -23,53 +23,7 @@ const STARVATION_MILLIS = 30_000;
 const MAX_QUEUED = MAX_EVENTS * 2;
 // Coalesce back-to-back streaming updates across threads before opening the next commit.
 const COALESCE_WINDOW_MS = 30;
-
-function estimateJsonBytes(value: unknown, depth = 0): number {
-  if (value === null || value === undefined) return 4;
-  switch (typeof value) {
-    case "string":
-      return Buffer.byteLength(value) + 2 + (value.length >>> 3);
-    case "number":
-      return Number.isInteger(value) && value >= -999 && value <= 9999 ? 4 : 12;
-    case "boolean":
-      return value ? 4 : 5;
-    case "bigint":
-      return 16;
-    case "object": {
-      if (depth >= 6) {
-        try {
-          return Buffer.byteLength(JSON.stringify(value));
-        } catch {
-          return 64;
-        }
-      }
-      if (Array.isArray(value)) {
-        const len = value.length;
-        if (len === 0) return 2;
-        let bytes = 2;
-        for (let i = 0; i < len; i++) {
-          bytes += estimateJsonBytes(value[i], depth + 1) + 1;
-        }
-        return bytes;
-      }
-      if (value instanceof Date) return 26;
-      if (ArrayBuffer.isView(value)) return value.byteLength * 2 + 32;
-      if (typeof (value as { readonly toJSON?: unknown }).toJSON === "function") {
-        return 32;
-      }
-      let bytes = 2;
-      for (const key in value) {
-        if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
-        const prop = (value as Record<string, unknown>)[key];
-        if (prop === undefined) continue;
-        bytes += key.length + 4 + estimateJsonBytes(prop, depth + 1);
-      }
-      return bytes;
-    }
-    default:
-      return 0;
-  }
-}
+const encodeQueue = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 export const enabled = Config.Boolean("T3CODE_PROVIDER_COMMIT_BATCHING").pipe(
   Config.withDefault(true),
@@ -677,7 +631,10 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
               ? signal.event
               : undefined;
           if (snapshot !== undefined) {
-            const bytes = estimateJsonBytes(snapshot);
+            const bytes = yield* encodeQueue(snapshot).pipe(
+              Effect.map((encoded) => Buffer.byteLength(encoded)),
+              Effect.orElseSucceed(() => 0),
+            );
             const entity = snapshotEntity(snapshot);
             let urgent = isFinalSnapshot(snapshot);
             if (urgent) {

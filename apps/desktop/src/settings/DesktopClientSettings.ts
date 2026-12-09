@@ -10,7 +10,6 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Ref from "effect/Ref";
-import * as Semaphore from "effect/Semaphore";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 
@@ -192,45 +191,22 @@ export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const random = yield* SecureRandom.SecureRandom;
-  const cacheLock = yield* Semaphore.make(1);
-  let cached: Option.Option<ClientSettings> | undefined;
 
   return DesktopClientSettings.of({
-    get: Effect.suspend(() =>
-      cached !== undefined
-        ? Effect.succeed(cached)
-        : cacheLock.withPermit(
-            Effect.suspend(() =>
-              cached !== undefined
-                ? Effect.succeed(cached)
-                : readClientSettings(fileSystem, environment.clientSettingsPath).pipe(
-                    Effect.tap((value) =>
-                      Effect.sync(() => {
-                        cached = value;
-                      }),
-                    ),
-                  ),
-            ),
-          ),
-    ).pipe(Effect.withSpan("desktop.clientSettings.get")),
+    get: readClientSettings(fileSystem, environment.clientSettingsPath).pipe(
+      Effect.withSpan("desktop.clientSettings.get"),
+    ),
     set: Effect.fn("desktop.clientSettings.set")(function (settings) {
-      return cacheLock.withPermit(
-        random.uuidV4().pipe(
-          Effect.map((uuid) => uuid.replace(/-/g, "")),
-          Effect.flatMap((suffix) =>
-            writeClientSettings({
-              fileSystem,
-              path,
-              settingsPath: environment.clientSettingsPath,
-              settings,
-              suffix,
-            }),
-          ),
-          Effect.tap(() =>
-            Effect.sync(() => {
-              cached = Option.some(settings);
-            }),
-          ),
+      return random.uuidV4().pipe(
+        Effect.map((uuid) => uuid.replace(/-/g, "")),
+        Effect.flatMap((suffix) =>
+          writeClientSettings({
+            fileSystem,
+            path,
+            settingsPath: environment.clientSettingsPath,
+            settings,
+            suffix,
+          }),
         ),
       );
     }),

@@ -1870,8 +1870,10 @@ const ConversationTimeline = memo(function ConversationTimeline({
       if (pendingMinimap !== null && pendingMinimap.visitToken === visitToken) {
         pendingMinimapSelectRef.current = null;
         pendingScrollToTopOnTailExpandRef.current = false;
+        const resolvedIndex = rows.findIndex((row) => row.id === pendingMinimap.item.id);
+        const targetIndex = resolvedIndex >= 0 ? resolvedIndex : pendingMinimap.item.rowIndex;
         void listRef.current?.scrollToIndex({
-          index: pendingMinimap.item.rowIndex,
+          index: targetIndex,
           animated: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
           viewOffset: TIMELINE_MINIMAP_TARGET_OFFSET,
         });
@@ -1908,6 +1910,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     instanceSlot,
     listRef,
     liveFollowEnabled,
+    rows,
     scheduleMinimapRefresh,
     useInitialTailWindow,
     visitToken,
