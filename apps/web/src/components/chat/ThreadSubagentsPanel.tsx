@@ -48,6 +48,7 @@ import { cn } from "~/lib/utils";
 import { requestWorkspaceFocus } from "~/lib/workspaceFocus";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { selectThreadRightPanelState, useRightPanelStore } from "~/rightPanelStore";
+import { isThreadPoppedOut } from "~/threadPopoutStore";
 import {
   readThreadShell,
   useDescendantSubagentShells,
@@ -944,6 +945,8 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
           canOperate,
           canOperateWorkflow,
           openInPanel: (targetThreadId) => {
+            // A thread pop-out's panel has no tab for another conversation.
+            if (isThreadPoppedOut(threadRef)) return openInMain(targetThreadId);
             useRightPanelStore.getState().openThread(threadRef, targetThreadId);
             focusOpenedPanelThread(threadRef, targetThreadId);
           },
