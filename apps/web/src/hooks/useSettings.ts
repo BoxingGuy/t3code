@@ -72,7 +72,6 @@ import { environmentIdsKey } from "~/state/environmentAtomList";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 
 const CLIENT_SETTINGS_PERSISTENCE_ERROR_SCOPE = "[CLIENT_SETTINGS]";
-const ONBOARDING_COMPLETED_HINT_STORAGE_KEY = "t3code:onboarding-completed-v1";
 const BOOT_CLIENT_SETTINGS_STORAGE_KEY = "t3code:boot-client-settings-v1";
 const decodeBootClientSettingsJson = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.NullOr(ClientSettingsSchema)),
@@ -135,36 +134,6 @@ function readInitialClientSettingsSync(): ClientSettings | null {
   }
 }
 
-function getOnboardingHintStorage(): Storage | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const storage = window.localStorage;
-    return typeof storage?.getItem === "function" &&
-      typeof storage?.setItem === "function" &&
-      typeof storage?.removeItem === "function"
-      ? storage
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function syncOnboardingCompletedHint(onboardingCompletedAt: string | null): void {
-  const storage = getOnboardingHintStorage();
-  if (storage === null) return;
-  try {
-    if (onboardingCompletedAt !== null) {
-      if (storage.getItem(ONBOARDING_COMPLETED_HINT_STORAGE_KEY) !== "1") {
-        storage.setItem(ONBOARDING_COMPLETED_HINT_STORAGE_KEY, "1");
-      }
-    } else if (storage.getItem(ONBOARDING_COMPLETED_HINT_STORAGE_KEY) !== null) {
-      storage.removeItem(ONBOARDING_COMPLETED_HINT_STORAGE_KEY);
-    }
-  } catch {
-    // Storage may be unavailable or full in restricted browser contexts.
-  }
-}
-
 type UnifiedSettingsPatch = ServerSettingsPatch & ClientSettingsPatch;
 
 const clientSettingsListeners = new Set<() => void>();
@@ -184,9 +153,6 @@ let unsubscribeOtherTabClientSettings: (() => void) | null =
   window.desktopBridge === undefined
     ? subscribeBrowserClientSettingsWrites(refreshClientSettingsFromOtherTab)
     : null;
-if (initialClientSettings !== null) {
-  syncOnboardingCompletedHint(initialClientSettings.onboardingCompletedAt);
-}
 
 function emitClientSettingsChange() {
   for (const listener of clientSettingsListeners) {
@@ -206,7 +172,6 @@ function getClientSettingsSnapshot(): ClientSettings {
 
 function replaceClientSettingsSnapshot(settings: ClientSettings): void {
   clientSettingsSnapshot = settings;
-  syncOnboardingCompletedHint(settings.onboardingCompletedAt);
   syncBootClientSettingsCache(settings);
   emitClientSettingsChange();
 }
@@ -265,8 +230,6 @@ async function hydrateClientSettings(): Promise<void> {
       }
       if (persistedSettings) {
         replaceClientSettingsSnapshot(normalizeClientSettings(persistedSettings));
-      } else {
-        syncOnboardingCompletedHint(clientSettingsSnapshot.onboardingCompletedAt);
       }
       unsubscribeOtherTabClientSettings ??= subscribeBrowserClientSettingsWrites(
         refreshClientSettingsFromOtherTab,
@@ -928,7 +891,6 @@ export function __resetClientSettingsPersistenceForTests(): void {
   unsubscribeOtherTabClientSettings = null;
   clientSettingsListeners.clear();
   clientSettingsHydrationListeners.clear();
-  syncOnboardingCompletedHint(null);
   syncBootClientSettingsCache(null);
 }
 
@@ -937,6 +899,5 @@ export function __setClientSettingsForTests(settings: ClientSettings): void {
   clientSettingsSnapshot = settings;
   clientSettingsHydrationStatus = "ready";
   clientSettingsHydrationPromise = null;
-  syncOnboardingCompletedHint(settings.onboardingCompletedAt);
   syncBootClientSettingsCache(settings);
 }

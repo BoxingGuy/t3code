@@ -466,29 +466,10 @@ const ConnectedTimelineMinimap = memo(function ConnectedTimelineMinimap({
   );
 });
 
-type TailWindowRowsCache =
-  | {
-      readonly kind: "derived";
-      readonly visitToken: number;
-      readonly entryCount: number;
-      readonly sourceEntries: ReadonlyArray<TimelineEntry>;
-      readonly slicedEntries: ReadonlyArray<TimelineEntry>;
-      readonly input: MessagesTimelineRowsInput;
-      readonly rows: MessagesTimelineRow[];
-    }
-  | {
-      readonly kind: "cached-full";
-      readonly visitToken: number;
-      readonly rowCount: number;
-      readonly sourceRows: ReadonlyArray<MessagesTimelineRow>;
-      readonly rows: MessagesTimelineRow[];
-    };
-
 interface TimelineInstanceCache {
   positionedVisitToken: number;
   settledVisitToken: number;
   fullListVisitToken: number;
-  tailRowsCache: TailWindowRowsCache | null;
 }
 
 const timelineInstanceCache = new WeakMap<object, TimelineInstanceCache>();
@@ -506,87 +487,6 @@ function markTimelineInstanceFullList(slot: object, token: number): void {
   }
 }
 
-function clearTimelineTailRowsCache(instanceCache: TimelineInstanceCache): void {
-  if (instanceCache.tailRowsCache !== null) {
-    instanceCache.tailRowsCache = null;
-  }
-}
-
-function resolveCachedTimelineTailRows(
-  instanceCache: TimelineInstanceCache,
-  visitToken: number,
-  activeTailRowCount: number,
-  fullRows: ReadonlyArray<MessagesTimelineRow>,
-): MessagesTimelineRow[] {
-  const cached = instanceCache.tailRowsCache;
-  if (
-    cached !== null &&
-    cached.kind === "cached-full" &&
-    cached.visitToken === visitToken &&
-    cached.rowCount === activeTailRowCount &&
-    cached.sourceRows === fullRows
-  ) {
-    return cached.rows;
-  }
-  const sliced = sliceCachedTailRows(fullRows, activeTailRowCount);
-  instanceCache.tailRowsCache = {
-    kind: "cached-full",
-    visitToken,
-    rowCount: activeTailRowCount,
-    sourceRows: fullRows,
-    rows: sliced,
-  };
-  return sliced;
-}
-
-function resolveTimelineTailRows(
-  instanceCache: TimelineInstanceCache,
-  visitToken: number,
-  activeTailEntryCount: number,
-  timelineEntries: ReadonlyArray<TimelineEntry>,
-  fullRowsInput: MessagesTimelineRowsInput,
-  resolveTimelineMessages: ReturnType<typeof useMessages>,
-): MessagesTimelineRow[] {
-  const cached = instanceCache.tailRowsCache;
-  const derivedCache = cached !== null && cached.kind === "derived" ? cached : null;
-  const slicedEntries =
-    derivedCache !== null &&
-    derivedCache.visitToken === visitToken &&
-    derivedCache.entryCount === activeTailEntryCount &&
-    derivedCache.sourceEntries === timelineEntries
-      ? derivedCache.slicedEntries
-      : sliceInitialTailEntries(timelineEntries, activeTailEntryCount);
-  const tailRowsInput: MessagesTimelineRowsInput = {
-    ...fullRowsInput,
-    timelineEntries: slicedEntries,
-    ...(slicedEntries.length < timelineEntries.length
-      ? { threadStartCheckpointAvailable: false }
-      : {}),
-  };
-  if (
-    derivedCache !== null &&
-    derivedCache.visitToken === visitToken &&
-    derivedCache.entryCount === activeTailEntryCount &&
-    sameRowsInput(derivedCache.input, tailRowsInput)
-  ) {
-    return derivedCache.rows;
-  }
-  const derived = deriveMessagesTimelineRowsWithState(
-    tailRowsInput,
-    null,
-    resolveTimelineMessages,
-  ).rows;
-  instanceCache.tailRowsCache = {
-    kind: "derived",
-    visitToken,
-    entryCount: activeTailEntryCount,
-    sourceEntries: timelineEntries,
-    slicedEntries,
-    input: tailRowsInput,
-    rows: derived,
-  };
-  return derived;
-}
 const TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH = {
   ...TIMELINE_MAINTAIN_SCROLL_AT_END,
   animated: true,
@@ -952,7 +852,6 @@ const ConversationTimeline = memo(function ConversationTimeline({
           : 1,
       settledVisitToken: 0,
       fullListVisitToken: 0,
-      tailRowsCache: null,
     };
     timelineInstanceCache.set(instanceSlot, instanceCache);
   }
@@ -1321,28 +1220,29 @@ const ConversationTimeline = memo(function ConversationTimeline({
     bypassIncrementalRows ? INITIAL_TAIL_NOOP_CACHE_KEY : fullRowsIdentity,
     bypassIncrementalRows ? INITIAL_TAIL_NOOP_ROWS_INPUT : fullRowsInput,
   );
-  if (!useInitialTailWindow) {
-    if (cachedFullRows === null) {
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- caches the full derived timeline rows in the module LRU cache only after commit
+  useLayoutEffect(() => {
+    if (!useInitialTailWindow && cachedFullRows === null) {
       rememberFullTimelineRowsCache(fullRowsCacheKey, fullRowsInput, fullRawRows);
     }
-    clearTimelineTailRowsCache(instanceCache);
-  }
+  }, [cachedFullRows, fullRawRows, fullRowsCacheKey, fullRowsInput, useInitialTailWindow]);
   const rawRows = useInitialTailWindow
     ? cachedFullRows !== null
-      ? resolveCachedTimelineTailRows(
-          instanceCache,
-          visitToken,
-          activeTailEntryCount,
-          cachedFullRows.rows,
-        )
-      : resolveTimelineTailRows(
-          instanceCache,
-          visitToken,
-          activeTailEntryCount,
-          timelineEntries,
-          fullRowsInput,
-          resolveTimelineMessages,
-        )
+      ? sliceCachedTailRows(cachedFullRows.rows, activeTailEntryCount)
+      : (() => {
+          const slicedEntries = sliceInitialTailEntries(timelineEntries, activeTailEntryCount);
+          return deriveMessagesTimelineRowsWithState(
+            {
+              ...fullRowsInput,
+              timelineEntries: slicedEntries,
+              ...(slicedEntries.length < timelineEntries.length
+                ? { threadStartCheckpointAvailable: false }
+                : {}),
+            },
+            null,
+            resolveTimelineMessages,
+          ).rows;
+        })()
     : cachedFullRows !== null
       ? cachedFullRows.rows
       : fullRawRows;

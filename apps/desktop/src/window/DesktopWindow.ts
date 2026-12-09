@@ -643,10 +643,6 @@ export const make = Effect.gen(function* () {
       onSome: (iconPaths) => getIconOption(iconPaths, environment.platform),
     });
     const preferredSystemLanguages = Option.getOrUndefined(preferredSystemLanguagesOption);
-    const clientSettingsValue = Option.flatten(clientSettingsReadOption);
-    const onboardingCompletedHint =
-      Option.isSome(clientSettingsValue) &&
-      clientSettingsValue.value.onboardingCompletedAt !== null;
     let hasInitialClientSettings = false;
     let initialClientSettings: ClientSettings | null = null;
     if (Option.isSome(clientSettingsReadOption)) {
@@ -659,7 +655,7 @@ export const make = Effect.gen(function* () {
         ).pipe(Effect.option);
         if (
           Option.isSome(encodedSettings) &&
-          encodedSettings.value.length <= MAX_PRELOAD_CLIENT_SETTINGS_BYTES
+          Buffer.byteLength(encodedSettings.value, "utf8") <= MAX_PRELOAD_CLIENT_SETTINGS_BYTES
         ) {
           hasInitialClientSettings = true;
           initialClientSettings = clientSettingsReadOption.value.value;
@@ -708,7 +704,6 @@ export const make = Effect.gen(function* () {
         : {}),
       ...(Option.isSome(systemLocaleOption) ? { systemLocale: systemLocaleOption.value } : {}),
       ...(preferredSystemLanguages !== undefined ? { preferredSystemLanguages } : {}),
-      ...(onboardingCompletedHint ? { onboardingCompletedHint: true } : {}),
       ...(Option.isSome(bootPrimaryShellSeedJsonOption)
         ? { bootPrimaryShellSeedJson: bootPrimaryShellSeedJsonOption.value }
         : {}),

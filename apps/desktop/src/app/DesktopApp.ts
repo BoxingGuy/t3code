@@ -320,13 +320,23 @@ const prepareDesktopRendererSurface = Effect.fn("desktop.prepareRendererSurface"
         yield* installDesktopIpcHandlers();
         yield* logBootstrapInfo("bootstrap ipc handlers registered");
       }),
-      frontend.start.pipe(
-        Effect.ensuring(
-          state.customFrontendActive !== undefined
-            ? Ref.set(state.customFrontendActive, frontend.current() !== undefined)
-            : Effect.void,
-        ),
-      ),
+      Effect.gen(function* () {
+        yield* frontend.start.pipe(
+          Effect.ensuring(
+            Effect.suspend(() =>
+              state.customFrontendActive !== undefined
+                ? Ref.set(state.customFrontendActive, frontend.current() !== undefined)
+                : Effect.void,
+            ),
+          ),
+        );
+        if (state.customFrontendActive !== undefined) {
+          const activeRef = state.customFrontendActive;
+          yield* frontend.onChange(() => {
+            Effect.runSync(Ref.set(activeRef, frontend.current() !== undefined));
+          });
+        }
+      }),
       updates.configure.pipe(
         Effect.catchCause((cause) =>
           logStartupError("desktop updates initialization failed", { cause: Cause.pretty(cause) }),

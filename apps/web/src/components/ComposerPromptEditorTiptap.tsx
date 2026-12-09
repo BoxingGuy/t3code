@@ -2090,15 +2090,6 @@ function ComposerPromptEditorTiptapInner(
     const normalizedCursor = echoedSelection
       ? echoedSelection.cursor
       : clampCollapsedComposerCursor(value, cursor, literalText);
-    if (
-      !initialSelection &&
-      !externalSyncForced &&
-      previousSnapshot.value === value &&
-      previousSnapshot.cursor === cursor
-    ) {
-      pendingLocalValuesRef.current.clear();
-      return;
-    }
     // Preserve an active live selection (e.g. Ctrl+A) when a lagging deferred prompt sync commits
     // the same text with an older caret offset.
     if (

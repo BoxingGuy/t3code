@@ -49,7 +49,6 @@ interface PreloadBootPayload {
   readonly hasLegacyLocalStorage?: boolean;
   readonly systemLocale?: string;
   readonly preferredSystemLanguages?: readonly string[];
-  readonly onboardingCompletedHint?: boolean;
   readonly bootPrimaryShellSeedJson?: string;
 }
 
@@ -80,16 +79,11 @@ if (!isInitialWindowBoot || preloadBoot?.hasLegacyLocalStorage !== false) {
   } catch {}
 }
 
-// Seed first-pass boot hints from persisted desktop state before renderer scripts execute,
-// while preserving any live localStorage values already written by a previous session.
+// Refresh Frame 0 boot hints from persisted desktop state before renderer scripts execute.
+// bootPrimaryShellSeedJson intentionally replaces any prior t3code:boot-shell-v1 entry so
+// deleted or added projects reflect the latest shutdown snapshot on initial launch.
 if (isInitialWindowBoot) {
   try {
-    if (
-      preloadBoot?.onboardingCompletedHint === true &&
-      window.localStorage.getItem("t3code:onboarding-completed-v1") !== "1"
-    ) {
-      window.localStorage.setItem("t3code:onboarding-completed-v1", "1");
-    }
     if (
       typeof preloadBoot?.bootPrimaryShellSeedJson === "string" &&
       preloadBoot.bootPrimaryShellSeedJson.length > 0
@@ -98,8 +92,9 @@ if (isInitialWindowBoot) {
     }
   } catch {}
 
-  // Hand off persisted client settings via sessionStorage so the renderer hydrates synchronously on Frame 0.
+  // Hand off persisted client settings and the one-shot initial-reveal marker via sessionStorage.
   try {
+    window.sessionStorage.setItem("t3code:initial-reveal-pending-v1", "1");
     if (
       preloadBoot?.initialClientSettings !== null &&
       typeof preloadBoot?.initialClientSettings === "object" &&
@@ -112,10 +107,12 @@ if (isInitialWindowBoot) {
     }
   } catch {}
 } else {
-  // On Cmd+R reload or popout window open, drop any cached boot client settings so
-  // the renderer reads live persisted settings via IPC instead of a stale snapshot.
+  // On Cmd+R reload, background forceReload, or popout window open, drop cached boot client
+  // settings (so live disk settings reload via IPC) and the initial-reveal marker (so reloads
+  // never call revealWindow and steal OS focus).
   try {
     window.sessionStorage.removeItem("t3code:boot-client-settings-v1");
+    window.sessionStorage.removeItem("t3code:initial-reveal-pending-v1");
   } catch {}
 }
 

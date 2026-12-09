@@ -1606,7 +1606,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }
       pendingPromptSyncStartedAtRef.current = null;
       const pending = pendingPromptSyncRef.current;
-      if (pending === null) return;
+      if (pending === null) {
+        if (options?.flushPersist) {
+          flushComposerDraftPersistence();
+        }
+        return;
+      }
       pendingPromptSyncRef.current = null;
       promptSyncGenerationRef.current += 1;
       const generation = promptSyncGenerationRef.current;

@@ -31,8 +31,21 @@ function waitForFontsReady(timeoutMs: number): Promise<void> {
   });
 }
 
+function consumeInitialBootRevealMarker(): boolean {
+  try {
+    if (window.sessionStorage.getItem("t3code:initial-reveal-pending-v1") !== "1") {
+      return false;
+    }
+    window.sessionStorage.removeItem("t3code:initial-reveal-pending-v1");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function schedulePostCommitReveal(): void {
   if (typeof window.desktopBridge?.revealWindow !== "function") return;
+  if (!consumeInitialBootRevealMarker()) return;
   let revealed = false;
   let frameA: number | null = null;
   let frameB: number | null = null;
