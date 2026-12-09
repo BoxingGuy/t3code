@@ -4047,6 +4047,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           }
                           activeGroup={outline?.active}
                           layout={outline?.differences.layout ?? rowLayout}
+                          section={section}
                           navigationParent={
                             outline?.id ??
                             folderRow ??
