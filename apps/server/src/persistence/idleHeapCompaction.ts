@@ -5,7 +5,7 @@ import { compactActiveSqliteWriters } from "@t3tools/shared/nodeSqliteClient";
 
 export const REAL_CLOCK_EPOCH_THRESHOLD_MS = 1_000_000_000_000;
 
-const IDLE_WRITE_COMPACT_DELAY_MS = 10_000;
+const IDLE_WRITE_COMPACT_DELAY_MS = 4_000;
 const IDLE_WRITE_COMPACT_MIN_WEIGHT = 4;
 
 type V8Gc = (options?: {
