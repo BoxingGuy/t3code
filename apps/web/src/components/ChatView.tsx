@@ -363,6 +363,9 @@ import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
 import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
+import { HeaderGitPushButton } from "./chat/HeaderGitPushButton";
+import { HeaderTaskProgressBar } from "./chat/HeaderTaskProgressBar";
+import { HeaderTokenUsage } from "./chat/HeaderTokenUsage";
 import { useSideChat } from "./chat/useSideChat";
 import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
 import { useOpenSurfaceInMainView } from "../hooks/useOpenSurfaceInMainView";
@@ -4005,6 +4008,20 @@ export default function ChatView(props: ChatViewProps) {
                 ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
                 : {})}
               {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
+              trailing={
+                <>
+                  <HeaderTokenUsage usage={activeContextWindow} />
+                  <HeaderGitPushButton
+                    environmentId={activeThread.environmentId}
+                    cwd={gitStatusCwd}
+                    threadId={isServerThread ? activeThread.id : null}
+                  />
+                </>
+              }
+            />
+            <HeaderTaskProgressBar
+              active={isWorking}
+              pendingTasks={pendingBackgroundTasks.length}
             />
           </header>
         )}

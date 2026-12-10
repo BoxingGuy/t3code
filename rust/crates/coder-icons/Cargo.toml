@@ -1,0 +1,10 @@
+[package]
+name = "coder-icons"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Renders assets/coder/app-icon.svg to the web favicons, PWA icons and Windows .ico."
+
+[dependencies]
+resvg = "0.45"
+ico = "0.4"

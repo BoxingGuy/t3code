@@ -2858,3 +2858,23 @@ code {
 .messages-timeline-scroll:focus-visible {
   outline: none;
 }
+
+/* Coder: header task progress bar (indeterminate sweep). */
+@keyframes coder-task-progress {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.coder-task-progress {
+  animation: coder-task-progress 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .coder-task-progress {
+    animation: none;
+  }
+}
